@@ -79,7 +79,7 @@ class Config:
             os.path.join(os.path.expanduser("~"), ".wgpm-agent.json"),
         )
         self.webhook_tolerance = num("WGPM_WEBHOOK_TOLERANCE", 120)
-        self.poll_seconds = num("WGPM_POLL_SECONDS", 300)
+        self.poll_seconds = num("WGPM_POLL_SECONDS", 60)
         self.listen = env.get("WGPM_LISTEN", "127.0.0.1:8080")
         self.webhook_secret = env.get("WGPM_WEBHOOK_SECRET", "")
 
@@ -627,7 +627,7 @@ class Agent:
                          self.state["seq"], seq)
 
             # An event describes a changed rule, not necessarily the selected
-            # rule. The profile is authoritative for lowest-extPort selection.
+            # rule. The profile is authoritative for rule selection.
             self.reconcile(commit_seq=seq)
             self._remember(event_id)
             return 200
@@ -673,17 +673,21 @@ class Agent:
                         and self._valid_port(rule.get("extPort"))
                         and self._valid_port(rule.get("intPort"))]
             if not forwards:
-                log.info("reconcile: peer has no forwards")
                 next_state = {
                     "seq": self.state["seq"] if commit_seq is None else commit_seq,
                     "extPort": None, "intPort": None, "ruleId": None,
                 }
                 if next_state != self.state:
+                    log.info("reconcile: peer has no forwards")
                     self._persist(next_state)
                 return
-            target = min(forwards, key=lambda rule: (
-                rule["extPort"], rule["intPort"], str(rule.get("id") or ""),
-            ))
+            # Stay on the applied rule while it exists: a new forward for some
+            # other service must not take over the torrent client's port.
+            current = self.state["ruleId"]
+            target = next((rule for rule in forwards if current and rule.get("id") == current), None) \
+                or min(forwards, key=lambda rule: (
+                    rule["extPort"], rule["intPort"], str(rule.get("id") or ""),
+                ))
             self.apply_rule(
                 target["extPort"], target["intPort"], target.get("id"), seq=commit_seq,
             )
@@ -764,11 +768,13 @@ def serve(config, agent):
     if config.poll_seconds > 0:
         def poller():
             while True:
-                time.sleep(config.poll_seconds)
                 try:
                     agent.reconcile()
                 except AgentError as err:
                     log.error("reconcile poll failed: %s", err)
+                except Exception:  # an escaped error would end polling for good
+                    log.exception("reconcile poll failed unexpectedly")
+                time.sleep(config.poll_seconds)
 
         threading.Thread(target=poller, daemon=True).start()
 

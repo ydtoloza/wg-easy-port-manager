@@ -36,6 +36,8 @@ const RANGE_TO_POINTS = {
   '30d': 180,
 };
 
+const PERSIST_INTERVAL_MS = 5 * 60 * 1000;
+
 // Port of network-dashboard computeSpeeds: counter resets (reboots,
 // interface restarts) never produce negative speeds.
 function computeSpeeds(prevRx, prevTx, prevTs, curRx, curTx, now) {
@@ -211,8 +213,9 @@ module.exports = class TrafficStats {
         await this.tickLinux(now);
       }
       this.lastTickAt = now;
-      // Persist peaks/totals at most every 30s (atomic write, best-effort).
-      if (now - this.persistAt > 30000) {
+      // The file is rewritten whole (~350 KB when full), so persist sparingly;
+      // a clean shutdown saves too, only a crash loses this window.
+      if (now - this.persistAt > PERSIST_INTERVAL_MS) {
         this.persistAt = now;
         await this.save().catch(() => {});
       }
@@ -507,7 +510,10 @@ module.exports = class TrafficStats {
   }
 
   async save() {
-    if (!this.wgPath) return;
+    // Without a restore this instance only holds empty aggregates: writing
+    // them would erase the persisted history.
+    if (!this.wgPath || !this.loadPromise) return;
+    await this.loadPromise;
     try {
       const target = path.join(this.wgPath, 'traffic-history.json');
       const payload = JSON.stringify({

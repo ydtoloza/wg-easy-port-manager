@@ -140,6 +140,7 @@ const guardedLookup = (allowPrivate) => (hostname, options, callback) => {
     if (err) return callback(err);
     const list = Array.isArray(addresses) ? addresses : [{ address: addresses, family: 4 }];
     if (allowPrivate) {
+      if (options.all) return callback(null, list);
       const first = list[0];
       return callback(null, first.address, first.family);
     }

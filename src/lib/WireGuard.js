@@ -21,6 +21,7 @@ const {
 } = require('./NetworkPolicy');
 
 const {
+  PORT,
   WG_PATH,
   WG_HOST,
   WG_PORT,
@@ -69,6 +70,9 @@ const serializeServerSettingsPublic = (settings) => Object.fromEntries(
   Object.entries(settings).filter(([key]) => SERVER_SETTING_KEYS.includes(key)
     && !HIDDEN_SERVER_SETTING_KEYS.has(key)),
 );
+
+const CONNTRACK_MAX = 131072;
+const RULES_CHECK_INTERVAL_MS = 60 * 1000;
 
 const isPlainObject = (value) => value !== null
   && typeof value === 'object'
@@ -157,6 +161,7 @@ module.exports = class WireGuard {
     this.__settingsRecoveryConfig = null;
     this.__webhookConfig = null;
     this.__eventSeq = null;
+    this.__dump = { at: 0, output: null };
     this.__probeState = new Map(); // key: `${clientId}:${ruleKey}` -> { lastAt, inFlight }
   }
 
@@ -414,6 +419,7 @@ module.exports = class WireGuard {
     if (!isPlainObject(config) || !isPlainObject(config.server) || !isPlainObject(config.clients)) {
       throw new Error('wg0.json has an invalid structure and was not overwritten.');
     }
+    this.__alignSubnetSettings(config);
 
     // Migrate fields introduced after the initial configuration format.
     for (const [clientId, client] of Object.entries(config.clients)) {
@@ -489,6 +495,26 @@ module.exports = class WireGuard {
     this.__validateConfig(config);
     this.__config = config;
     return config;
+  }
+
+  // wg0.json is canonical: a WG_DEFAULT_ADDRESS edited in the environment (or a
+  // restored backup) must not leave NAT and new clients on another subnet than
+  // the server and its existing clients. Changing it in the UI migrates them.
+  __alignSubnetSettings(config) {
+    const { address, addressV6 } = config.server;
+    const settings = { ...this.__serverSettings };
+    const template = typeof address === 'string' ? address.replace(/\d+$/, 'x') : null;
+    if (Util.isValidIPv4(address) && template !== settings.defaultAddress) settings.defaultAddress = template;
+    if (settings.enableIpv6 && addressV6 && Util.isValidIPv6(addressV6)
+      && !isSameIPv6Subnet64(addressV6, settings.defaultAddressV6.replace('x', '1'))) {
+      settings.defaultAddressV6 = addressV6.replace(/[^:]*$/, 'x');
+    }
+    for (const key of ['defaultAddress', 'defaultAddressV6']) {
+      if (settings[key] === this.__serverSettings[key]) continue;
+      // eslint-disable-next-line no-console
+      console.warn(`${key} ${this.__serverSettings[key]} does not match wg0.json; using ${settings[key]}.`);
+    }
+    this.__serverSettings = settings;
   }
 
   __validateConfig(config, { strict = false } = {}) {
@@ -732,10 +758,39 @@ module.exports = class WireGuard {
       await this.__syncConfig();
       if (this.__settingsRecoveryPending) await this.__completeSettingsTransaction();
 
+      if (process.platform === 'linux') {
+        this.__rulesTimer = setInterval(() => this.__checkNetworkRules(), RULES_CHECK_INTERVAL_MS);
+        this.__rulesTimer.unref();
+      }
       debug('WireGuard initialization completed.');
     })();
 
     return this.__initPromise;
+  }
+
+  // `nft flush ruleset` or another firewall tool on the host removes our tables
+  // while we run, silently taking every forward and policy down.
+  // shortcut: only missing tables are noticed, compare rules if a tool edits them in place.
+  async __checkNetworkRules() {
+    if (this.__rulesCheckPending) return;
+    this.__rulesCheckPending = true;
+    try {
+      await this.__withMutation(async () => {
+        const tables = String(await Util.exec('nft list tables', { log: false })).split('\n').map((line) => line.trim());
+        const expected = ['table ip wgeasy_dnat', 'table inet wgeasy_filter'];
+        if (this.__serverSettings.enableIpv6) expected.push('table ip6 wgeasy_dnat');
+        const missing = expected.filter((table) => !tables.includes(table));
+        if (!missing.length) return;
+        // eslint-disable-next-line no-console
+        console.warn(`Network rules disappeared (${missing.join(', ')}); applying them again.`);
+        await this.__applyAllNetworkRules();
+      });
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.warn(`Network rules check failed, retrying in a minute: ${err.message}`);
+    } finally {
+      this.__rulesCheckPending = false;
+    }
   }
 
   async __bringWireGuardDown() {
@@ -758,11 +813,18 @@ module.exports = class WireGuard {
     // Host sysctls are authoritative; container attempts are non-privileged safe fallback when running with host network_mode + NET_ADMIN.
     await Util.exec('ip link set wg0 txqueuelen 5000 2>/dev/null || ip link set dev wg0 txqueuelen 5000 2>/dev/null || true').catch(() => {});
     await Util.exec(
-      'sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216 net.core.rmem_default=262144 net.core.wmem_default=262144 net.ipv4.udp_mem="102400 524288 16777216" net.core.netdev_max_backlog=5000 2>/dev/null || true',
+      'sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216 net.core.rmem_default=262144 net.core.wmem_default=262144 net.core.netdev_max_backlog=5000 2>/dev/null || true',
     ).catch(() => {});
-    await Util.exec(
-      'sysctl -w net.netfilter.nf_conntrack_max=262144 2>/dev/null || echo 262144 > /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || true',
-    ).catch(() => {});
+    // Raised only when lower, so a larger host value wins. /proc/sys is usually
+    // read-only in the container: then all we can do is tell the operator.
+    const conntrackMax = Number(await Util.exec(
+      `f=/proc/sys/net/netfilter/nf_conntrack_max; [ "$(cat $f)" -ge ${CONNTRACK_MAX} ] || echo ${CONNTRACK_MAX} > $f; cat $f`,
+      { log: false },
+    ).catch(() => 0));
+    if (conntrackMax > 0 && conntrackMax < CONNTRACK_MAX) {
+      // eslint-disable-next-line no-console
+      console.warn(`nf_conntrack_max is ${conntrackMax}: connections will drop under load. Run scripts/host-tune.sh --apply on the host.`);
+    }
   }
 
   async saveConfig() {
@@ -873,10 +935,24 @@ ${client.preSharedKey ? `PresharedKey = ${client.preSharedKey}\n` : ''
     debug('Config synced.');
   }
 
+  // Shared by every open panel and portal user: one spawn per second at most.
+  __wgDump() {
+    if (Date.now() - this.__dump.at >= 900) {
+      this.__dump = { at: Date.now(), output: Util.exec('wg show wg0 dump', { log: false }) };
+    }
+    return this.__dump.output;
+  }
+
   async getClients() {
     if (process.platform !== 'linux') {
       return [DUMMY_CLIENT_PREVIEW];
     }
+
+    // Spawned before queueing so polling never holds back a mutation.
+    const dump = await this.__wgDump().catch((err) => {
+      debug(`Warning: Could not fetch wireguard dump: ${err.message}`);
+      return '';
+    });
 
     // Serialized behind the mutation queue so clients can never observe
     // half-applied (or later rolled-back) in-memory state.
@@ -916,40 +992,33 @@ ${client.preSharedKey ? `PresharedKey = ${client.preSharedKey}\n` : ''
       });
 
       // Loop WireGuard status
-      try {
-        const dump = await Util.exec('wg show wg0 dump', {
-          log: false,
+      String(dump || '')
+        .trim()
+        .split('\n')
+        .slice(1)
+        .forEach((line) => {
+          const [
+            publicKey,
+            preSharedKey, // eslint-disable-line no-unused-vars
+            endpoint,
+            allowedIps, // eslint-disable-line no-unused-vars
+            latestHandshakeAt,
+            transferRx,
+            transferTx,
+            persistentKeepalive,
+          ] = line.split('\t');
+
+          const client = clients.find((c) => c.publicKey === publicKey);
+          if (!client) return;
+
+          client.latestHandshakeAt = latestHandshakeAt === '0'
+            ? null
+            : new Date(Number(`${latestHandshakeAt}000`));
+          client.endpoint = endpoint && endpoint !== '(none)' ? endpoint : null;
+          client.transferRx = Number(transferRx);
+          client.transferTx = Number(transferTx);
+          client.persistentKeepalive = persistentKeepalive;
         });
-        dump
-          .trim()
-          .split('\n')
-          .slice(1)
-          .forEach((line) => {
-            const [
-              publicKey,
-              preSharedKey, // eslint-disable-line no-unused-vars
-              endpoint,
-              allowedIps, // eslint-disable-line no-unused-vars
-              latestHandshakeAt,
-              transferRx,
-              transferTx,
-              persistentKeepalive,
-            ] = line.split('\t');
-
-            const client = clients.find((c) => c.publicKey === publicKey);
-            if (!client) return;
-
-            client.latestHandshakeAt = latestHandshakeAt === '0'
-              ? null
-              : new Date(Number(`${latestHandshakeAt}000`));
-            client.endpoint = endpoint && endpoint !== '(none)' ? endpoint : null;
-            client.transferRx = Number(transferRx);
-            client.transferTx = Number(transferTx);
-            client.persistentKeepalive = persistentKeepalive;
-          });
-      } catch (err) {
-        debug(`Warning: Could not fetch wireguard dump: ${err.message}`);
-      }
 
       const now = Date.now();
       for (const client of clients) {
@@ -1290,6 +1359,21 @@ Endpoint = ${this.__serverSettings.host}:${this.__serverSettings.configPort}`;
     };
   }
 
+  // DNAT runs before local delivery, so forwarding a port the host serves would
+  // hand SSH or this panel to a peer. Checked when a port is assigned, not on
+  // load: a service started later must not make a stored config invalid.
+  async __hostPorts() {
+    const ports = await Util.listeningPorts();
+    ports.tcp.add(Number(PORT));
+    return (proto, port) => (proto !== 'udp' && ports.tcp.has(port)) || (proto !== 'tcp' && ports.udp.has(port));
+  }
+
+  async __assertNotHostPort(proto, port) {
+    if ((await this.__hostPorts())(proto, port)) {
+      throw new ServerError(`Port ${proto}/${port} is in use by the server itself`, 409);
+    }
+  }
+
   __isPortFree(config, proto, port) {
     return !Object.values(config.clients).some((peer) => Array.isArray(peer.portForwards)
       && peer.portForwards.some((rule) => (rule.proto === proto || rule.proto === 'both' || proto === 'both')
@@ -1304,10 +1388,11 @@ Endpoint = ${this.__serverSettings.host}:${this.__serverSettings.configPort}`;
       this.__getUser(config, userId);
       const min = Number(this.__serverSettings.portFwdMin);
       const max = Number(this.__serverSettings.portFwdMax);
+      const isHostPort = await this.__hostPorts();
       const ports = new Set();
       for (let tries = 0; ports.size < PORT_OFFER_COUNT && tries < 2000; tries++) {
         const port = crypto.randomInt(min, max + 1);
-        if (this.__isPortAllowed(port) && this.__isPortFree(config, 'both', port)) ports.add(port);
+        if (this.__isPortAllowed(port) && this.__isPortFree(config, 'both', port) && !isHostPort('both', port)) ports.add(port);
       }
       const offered = [...ports].sort((a, b) => a - b);
       this.__portOffers.set(userId, { ports: offered, expiresAt: Date.now() + PORT_OFFER_TTL_MS });
@@ -1335,6 +1420,7 @@ Endpoint = ${this.__serverSettings.host}:${this.__serverSettings.configPort}`;
       if (!this.__isPortAllowed(port) || !this.__isPortFree(config, 'both', port)) {
         throw new ServerError('Port is no longer available, ask for new options', 409);
       }
+      await this.__assertNotHostPort('both', port);
       const client = await this.__newClient(config, `${user.name}-${family === 'v4' ? 'ipv4' : 'ipv6'}`);
       Object.assign(client, {
         ownerId: userId,
@@ -1401,7 +1487,7 @@ Endpoint = ${this.__serverSettings.host}:${this.__serverSettings.configPort}`;
             }
           },
           'delete-client',
-          { reloadWireGuard: true },
+          { detachPeer: removedClient.publicKey },
         );
       }
     });
@@ -1435,7 +1521,7 @@ Endpoint = ${this.__serverSettings.host}:${this.__serverSettings.configPort}`;
           Object.assign(client, previous);
         },
         'disable-client',
-        { reloadWireGuard: true },
+        { detachPeer: client.publicKey },
       );
     });
   }
@@ -1756,7 +1842,7 @@ Endpoint = ${this.__serverSettings.host}:${this.__serverSettings.configPort}`;
           Object.assign(client, previous);
         },
         'update-client-address',
-        { reloadWireGuard: true },
+        { detachPeer: client.publicKey },
       );
     });
   }
@@ -1880,12 +1966,15 @@ Endpoint = ${this.__serverSettings.host}:${this.__serverSettings.configPort}`;
       this.__validateConfig(restored, { strict: true });
 
       const oldConfig = this.__config;
+      const oldSettings = this.__serverSettings;
       await this.__transactionalDnatChange(
         () => {
           this.__config = restored;
+          this.__alignSubnetSettings(restored);
         },
         () => {
           this.__config = oldConfig;
+          this.__serverSettings = oldSettings;
         },
         'restore',
         { reloadWireGuard: true },
@@ -1898,6 +1987,7 @@ Endpoint = ${this.__serverSettings.host}:${this.__serverSettings.configPort}`;
     applyDnat = false,
     context = 'config-change',
     reloadWireGuard = false,
+    detachPeer = null,
     event = null,
   } = {}) {
     await mutate();
@@ -1911,6 +2001,9 @@ Endpoint = ${this.__serverSettings.host}:${this.__serverSettings.configPort}`;
         await this.__bringWireGuardUp();
         interfaceDown = false;
       } else {
+        // Detached before its rules change, so the peer never sends without its
+        // policy and nobody else is disconnected; syncconf re-adds it if kept.
+        if (detachPeer) await Util.execFile('wg', ['set', 'wg0', 'peer', detachPeer, 'remove']);
         if (applyDnat) await this.__applyAllDnatRules();
         await this.saveConfig();
       }
@@ -1992,6 +2085,9 @@ Endpoint = ${this.__serverSettings.host}:${this.__serverSettings.configPort}`;
 
   // Shutdown wireguard
   async Shutdown() {
+    // A check still running would recreate the tables removed below.
+    clearInterval(this.__rulesTimer);
+    await this.waitForMutations();
     await this.__bringWireGuardDown();
     // Remove owned tables so no host rules survive the service.
     await Util.exec('nft delete table ip wgeasy_dnat').catch(() => {});
@@ -2017,6 +2113,9 @@ Endpoint = ${this.__serverSettings.host}:${this.__serverSettings.configPort}`;
       const previous = { ...this.__serverSettings };
       const candidate = this.__normalizeServerSettings(settings, previous, true);
       this.__serverSettings = candidate;
+      // The rest only reaches client files and nft: no need to drop every tunnel.
+      const restart = ['port', 'device', 'mtu', 'defaultAddress', 'defaultAddressV6', 'enableIpv6']
+        .some((key) => String(candidate[key]) !== String(previous[key]));
 
       if (candidate.defaultAddress !== previous.defaultAddress) {
         config.server.address = candidate.defaultAddress.replace('x', '1');
@@ -2049,17 +2148,19 @@ Endpoint = ${this.__serverSettings.host}:${this.__serverSettings.configPort}`;
           previousConfig,
           JSON.parse(JSON.stringify(config)),
         );
-        await this.__bringWireGuardDown();
+        if (restart) await this.__bringWireGuardDown();
         await this.__saveConfig(config);
         await this.__ensureNftablesSetup();
         await this.__applyAllDnatRules();
-        await this.__bringWireGuardUp();
+        if (restart) await this.__bringWireGuardUp();
         await this.__completeSettingsTransaction();
       } catch (err) {
         const rollbackErrors = [];
-        await this.__bringWireGuardDown().catch((rollbackErr) => {
-          rollbackErrors.push(`WireGuard shutdown rollback failed: ${rollbackErr.message}`);
-        });
+        if (restart) {
+          await this.__bringWireGuardDown().catch((rollbackErr) => {
+            rollbackErrors.push(`WireGuard shutdown rollback failed: ${rollbackErr.message}`);
+          });
+        }
         this.__serverSettings = previous;
         this.__config = previousConfig;
         let configRollbackFailed = false;
@@ -2072,9 +2173,11 @@ Endpoint = ${this.__serverSettings.host}:${this.__serverSettings.configPort}`;
           .catch((rollbackErr) => {
             rollbackErrors.push(`DNAT settings rollback failed: ${rollbackErr.message}`);
           });
-        await this.__bringWireGuardUp().catch((rollbackErr) => {
-          rollbackErrors.push(`WireGuard settings rollback failed: ${rollbackErr.message}`);
-        });
+        if (restart) {
+          await this.__bringWireGuardUp().catch((rollbackErr) => {
+            rollbackErrors.push(`WireGuard settings rollback failed: ${rollbackErr.message}`);
+          });
+        }
         if (configRollbackFailed) {
           // The disk still holds the candidate config. Keep the journal: boot
           // recovery rewrites wg0.json from previousConfig, which is the only
@@ -2513,12 +2616,13 @@ Endpoint = ${this.__serverSettings.host}:${this.__serverSettings.configPort}`;
         (_, offset) => windowMin + offset,
       )];
 
+      const isHostPort = await this.__hostPorts();
       for (const port of candidates) {
         if (port < windowMin || port > windowMax) continue; // sticky ports may fall outside the requested window
         // __isPortAllowed enforces the policy window and the reserved ports
         // (server port, config port).
         if (!this.__isPortAllowed(port)) continue;
-        if (!this.__isPortFree(config, proto, port)) continue;
+        if (!this.__isPortFree(config, proto, port) || isHostPort(proto, port)) continue;
         return this.__addPortForward(clientId, proto, port, internalPort);
       }
       throw new ServerError('No free port available in the configured range', 409);
@@ -2562,6 +2666,8 @@ Endpoint = ${this.__serverSettings.host}:${this.__serverSettings.configPort}`;
       && c.portForwards.some((r) => (r.proto === proto || r.proto === 'both' || proto === 'both')
         && r.extPort === port));
     if (crossConflict) throw new ServerError(`Port ${proto}/${port} is already assigned to another peer`, 409);
+
+    await this.__assertNotHostPort(proto, port);
 
     const created = {
       id: crypto.randomUUID(), proto, extPort: port, intPort: internalPort,
@@ -2727,6 +2833,7 @@ Endpoint = ${this.__serverSettings.host}:${this.__serverSettings.configPort}`;
     if (crossConflict) throw new ServerError(`Port ${proto}/${port} is already assigned to another peer`, 409);
 
     const oldRule = client.portForwards[idx];
+    if (port !== oldRule.extPort || proto !== oldRule.proto) await this.__assertNotHostPort(proto, port);
     const updated = {
       id: Util.isValidRuleId(oldRule.id) ? oldRule.id : crypto.randomUUID(),
       proto,

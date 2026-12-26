@@ -38,7 +38,7 @@ env-only:
 | `WGPM_CLIENT` | `qbittorrent` \| `transmission` \| `deluge` | required |
 | `WGPM_STATE_FILE` | State file `{seq, extPort, intPort, ruleId}` | `~/.wgpm-agent.json` |
 | `WGPM_WEBHOOK_TOLERANCE` | Signature timestamp tolerance, seconds | `120` (CGNAT clock skew is real) |
-| `WGPM_POLL_SECONDS` | Reconcile poll interval; `0` disables | `300` |
+| `WGPM_POLL_SECONDS` | Reconcile poll interval, also run at startup; `0` disables both | `60` |
 | `WGPM_LISTEN` | Listener bind, `host:port` | `127.0.0.1:8080` |
 | `WGPM_WEBHOOK_SECRET` | Shared webhook secret (recommended) | none |
 
@@ -92,8 +92,8 @@ keep `WGPM_STATE_FILE` inside it as shown above.
 
 ## One-shot mode (cron users)
 
-`--once` reconciles once (polls `/api/peer/me`, selects the lowest own external
-rule, and applies that rule's internal port if client read-back differs),
+`--once` reconciles once (polls `/api/peer/me`, keeps the rule it already
+applied or, without one, selects the lowest own external rule, and applies that rule's internal port if client read-back differs),
 probes reachability and exits:
 
 | Exit code | Meaning |
@@ -132,7 +132,8 @@ probes reachability and exits:
   or gratuitously reannounced.
 - **Reconcile safety net**: every matching webhook and every
   `WGPM_POLL_SECONDS`, the agent polls its profile and converges to the internal
-  port associated with the lowest external forward. Events for non-selected
+  port of the rule it already applied; the lowest external forward is chosen
+  only on the first run or once that rule is deleted. Events for non-selected
   rules only advance sequence state. Polls never invent or
   advance server sequence numbers. Transient HTTP/socket failures are logged
   and retried on the next interval. Keep polling enabled as a safety net for

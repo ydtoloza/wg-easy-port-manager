@@ -26,7 +26,7 @@ class API {
     try {
       json = text ? JSON.parse(text) : undefined;
     } catch {
-      if (!res.ok) throw new Error(text || res.statusText);
+      if (!res.ok) throw Object.assign(new Error(text || res.statusText), { status: res.status });
       throw new Error('El servidor devolvió una respuesta inválida.');
     }
 
@@ -36,7 +36,7 @@ class API {
       const envelope = json && typeof json.error === 'object' && json.error !== null
         ? (json.error.message || json.error.code)
         : (json && (json.error || json.message));
-      throw new Error(envelope || res.statusText);
+      throw Object.assign(new Error(envelope || res.statusText), { status: res.status });
     }
 
     return json;

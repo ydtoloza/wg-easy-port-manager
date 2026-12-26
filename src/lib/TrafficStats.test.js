@@ -103,6 +103,7 @@ describe('TrafficStats sampler', () => {
     expect(stats.getHistory('1h').wg0).toHaveLength(3);
     expect(stats.getHistory('30d').wg0).toHaveLength(1);
 
+    stats.loadPromise = stats.load(); // save() only persists restored instances
     await stats.save();
     const reloaded = new TrafficStats({
       pollMs: 1000, samples: 200, wgPath: dir, now: Date.now,
@@ -135,6 +136,7 @@ describe('TrafficStats restart survival', () => {
       const previous = new TrafficStats({ pollMs: 1000, wgPath: dir, now: () => t });
       previous.recordIface('wg0', 9000, 4000, t);
       previous.recordSystem(80, 7, 90, 8, t);
+      previous.loadPromise = Promise.resolve();
       await previous.save();
 
       // Fresh instance (post-restart): aggregates start empty...
@@ -148,6 +150,18 @@ describe('TrafficStats restart survival', () => {
       expect(restarted.peaks.rxSpeed).toBe(9000);
       expect(restarted.peaks.cpu).toBe(80);
       restarted.stop();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never overwrites persisted history from an instance that did not restore it', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wgpm-traffic-unloaded-'));
+    try {
+      const file = path.join(dir, 'traffic-history.json');
+      fs.writeFileSync(file, '{"hours":[{"t":1}]}');
+      await new TrafficStats({ wgPath: dir }).save();
+      expect(fs.readFileSync(file, 'utf8')).toBe('{"hours":[{"t":1}]}');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

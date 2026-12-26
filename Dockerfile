@@ -11,7 +11,7 @@ RUN npm ci &&\
 # Copy build result to a new image.
 # This saves a lot of disk space.
 FROM docker.io/library/node:20-alpine
-HEALTHCHECK CMD /usr/bin/timeout 5s /bin/sh -c "/usr/bin/wg show wg0 >/dev/null && /usr/bin/wget -q -O /dev/null http://127.0.0.1:${PORT:-51821}/api/session" --interval=1m --timeout=5s --retries=3
+HEALTHCHECK --interval=1m --timeout=6s --start-period=30s --retries=3 CMD /usr/bin/timeout 5s /bin/sh -c "/usr/bin/wg show wg0 >/dev/null && /usr/bin/wget -q -O /dev/null http://127.0.0.1:${PORT:-51821}/api/session"
 COPY --from=build_node_modules /app /app
 
 # Move node_modules one directory up, so during development

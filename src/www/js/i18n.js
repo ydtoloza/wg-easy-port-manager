@@ -27,6 +27,8 @@ const messages = { // eslint-disable-line no-unused-vars
     ui: {
       panel: 'Panel',
       ports: 'Ports',
+      sessionExpired: 'The session expired. Sign in again.',
+      connectionLost: 'No connection to the server. The data shown may be out of date; retrying…',
       serverConfig: 'Server',
       themeLight: 'Light theme',
       themeDark: 'Dark theme',
@@ -495,6 +497,8 @@ const messages = { // eslint-disable-line no-unused-vars
     ui: {
       panel: 'Panel',
       ports: 'Puertos',
+      sessionExpired: 'La sesión ha caducado. Vuelve a entrar.',
+      connectionLost: 'Sin conexión con el servidor. Los datos pueden estar desactualizados; reintentando…',
       serverConfig: 'Servidor',
       themeLight: 'Tema claro',
       themeDark: 'Tema oscuro',

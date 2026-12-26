@@ -5,6 +5,9 @@
 const crypto = require('node:crypto');
 const dns = require('node:dns');
 const EventEmitter = require('node:events');
+
+const { once } = EventEmitter;
+const http = require('node:http');
 const https = require('node:https');
 const tls = require('node:tls');
 const {
@@ -262,6 +265,24 @@ describe('Webhook', () => {
       );
       expect(allowed).toBe(true);
       expect(fetchImpl).toHaveBeenCalledTimes(1);
+    });
+
+    it('delivers to private targets given by hostname with the opt-in', async () => {
+      const server = http.createServer((req, res) => res.end('{}'));
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      // Not a literal, so the connection goes through the guarded lookup.
+      const lookup = jest.spyOn(dns, 'lookup')
+        .mockImplementation((host, options, callback) => callback(null, [{ address: '127.0.0.1', family: 4 }]));
+      try {
+        expect(await deliver({
+          url: `http://nas.test:${server.address().port}/hook`, secret: 's', body: '{}', allowInsecure: true, allowPrivate: true,
+        }, { delay: async () => {} })).toBe(true);
+      } finally {
+        lookup.mockRestore();
+        server.closeAllConnections();
+        server.close();
+      }
     });
 
     it('rejects literal non-global targets without retrying', async () => {

@@ -50,6 +50,7 @@ const makeConfig = () => ({
 jest.mock('node:fs/promises');
 jest.mock('./Util');
 jest.mock('../config', () => ({
+  PORT: '51821',
   WG_PATH: '/mock/path',
   WG_HOST: '10.0.0.1',
   WG_PORT: '51820',
@@ -97,6 +98,7 @@ describe('WireGuard', () => {
 
     Util.exec.mockResolvedValue();
     Util.execFile.mockResolvedValue();
+    Util.listeningPorts.mockImplementation(async () => ({ tcp: new Set(), udp: new Set() }));
     Util.isValidIPv4.mockImplementation((ip) => /^(?:\d{1,3}\.){3}\d{1,3}$/.test(ip));
     Util.isValidIPv6.mockReturnValue(true);
     Util.isValidName.mockImplementation((s) => typeof s === 'string' && s.length > 0 && s.length <= 128
@@ -210,6 +212,64 @@ describe('WireGuard', () => {
     });
   });
 
+  describe('ports served by the host', () => {
+    beforeEach(() => {
+      Util.listeningPorts.mockImplementation(async () => ({ tcp: new Set([1024, 22335]), udp: new Set([5353]) }));
+    });
+
+    it('refuses to forward the panel or a listening host port', async () => {
+      for (const [proto, port] of [['tcp', 51821], ['tcp', 22335], ['both', 22335], ['udp', 5353]]) {
+        // eslint-disable-next-line no-await-in-loop
+        await expect(wg.addPortForward('client1', proto, port, 80)).rejects.toMatchObject({ statusCode: 409 });
+      }
+      await expect(wg.updatePortForward('client1', 0, 'tcp', 22335, 80)).rejects.toMatchObject({ statusCode: 409 });
+      await expect(wg.addPortForward('client1', 'udp', 22335, 80)).resolves.toBeDefined();
+    });
+
+    it('keeps an existing rule editable and skips host ports when auto-assigning', async () => {
+      Util.listeningPorts.mockImplementation(async () => ({ tcp: new Set([1024, 2000]), udp: new Set() }));
+      await expect(wg.updatePortForward('client1', 0, 'tcp', 2000, 8080)).resolves.toBeDefined();
+      await expect(wg.autoAssignPortForward('client1', { proto: 'tcp', intPort: 80, rangeEnd: 1100 }))
+        .resolves.toMatchObject({ extPort: 1025 });
+    });
+  });
+
+  describe('subnet settings', () => {
+    const onOtherSubnet = () => {
+      const config = makeConfig();
+      config.server.address = '10.9.0.1';
+      config.clients.client1.address = '10.9.0.2';
+      return config;
+    };
+    const lastRuleset = () => Util.execFile.mock.calls.findLast((call) => call[0] === 'nft')[2].input;
+
+    beforeEach(() => jest.spyOn(console, 'warn').mockImplementation(() => {}));
+    afterEach(() => console.warn.mockRestore()); // eslint-disable-line no-console
+
+    it('follows wg0.json when the environment names another subnet', async () => {
+      fs.readFile.mockImplementation(async (filename) => {
+        if (String(filename).endsWith('wg0.json')) return JSON.stringify(onOtherSubnet());
+        throw Object.assign(new Error('not found'), { code: 'ENOENT' });
+      });
+      await wg.__applyAllNetworkRules();
+      expect(lastRuleset()).toContain('ip saddr 10.9.0.0/24 oifname "eth0" masquerade');
+      expect((await wg.getServerConfig()).defaultAddress).toBe('10.9.0.x');
+    });
+
+    it('follows a restored backup and goes back if the restore fails', async () => {
+      await wg.getConfig();
+      Util.exec.mockImplementation(async (cmd) => {
+        if (cmd.includes('wg-quick up')) throw new Error('startup failed');
+      });
+      await expect(wg.restoreConfiguration(JSON.stringify(onOtherSubnet()))).rejects.toThrow('startup failed');
+      expect(wg.__serverSettings.defaultAddress).toBe('10.8.0.x');
+
+      Util.exec.mockResolvedValue();
+      await wg.restoreConfiguration(JSON.stringify(onOtherSubnet()));
+      expect(lastRuleset()).toContain('ip saddr 10.9.0.0/24');
+    });
+  });
+
   describe('removePortForward / updatePortForward', () => {
     it('rejects negative or decimal index', async () => {
       await expect(wg.removePortForward('client1', -1)).rejects.toThrow(ServerError);
@@ -226,18 +286,102 @@ describe('WireGuard', () => {
   });
 
   describe('client activation', () => {
+    const orderOf = (mock, command) => mock.mock.invocationCallOrder[
+      mock.mock.calls.findIndex(([cmd]) => cmd.startsWith(command))];
+    const detachOrder = () => {
+      expect(Util.execFile).toHaveBeenCalledWith('wg', ['set', 'wg0', 'peer', KEYS.clientPublic, 'remove']);
+      return orderOf(Util.execFile, 'wg');
+    };
+
+    it.each([
+      ['deleted', () => wg.deleteClient({ clientId: 'client1' })],
+      ['given another address', () => wg.updateClientAddress({ clientId: 'client1', address: '10.8.0.9' })],
+    ])('detaches only the peer being %s', async (_, change) => {
+      await wg.getConfig();
+      await change();
+      expect(detachOrder()).toBeLessThan(orderOf(Util.execFile, 'nft'));
+      expect(orderOf(Util.exec, 'wg syncconf')).toBeDefined();
+      expect(orderOf(Util.exec, 'wg-quick down')).toBeUndefined();
+    });
+
+    it('re-adds the detached peer when nft rejects the change', async () => {
+      await wg.getConfig();
+      let nftCalls = 0;
+      Util.execFile.mockImplementation(async (cmd) => {
+        if (cmd !== 'nft') return;
+        nftCalls += 1;
+        if (nftCalls === 1) throw new Error('nft failed');
+      });
+      await expect(wg.disableClient({ clientId: 'client1' })).rejects.toThrow('nft failed');
+      expect((await wg.getConfig()).clients.client1.enabled).toBe(true);
+      expect(nftCalls).toBe(2);
+      expect(detachOrder()).toBeLessThan(orderOf(Util.exec, 'wg syncconf'));
+    });
+
     it('updates DNAT rules when a client is disabled and enabled', async () => {
       await wg.disableClient({ clientId: 'client1' });
       const disabledRuleset = Util.execFile.mock.calls.findLast((call) => call[0] === 'nft')[2].input;
       expect(disabledRuleset).not.toContain('dport 2000');
-      const downCall = Util.exec.mock.calls.findIndex((call) => call[0] === 'wg-quick down wg0');
-      const upCall = Util.exec.mock.calls.findIndex((call) => call[0] === 'wg-quick up wg0');
-      expect(Util.exec.mock.invocationCallOrder[downCall]).toBeLessThan(Util.execFile.mock.invocationCallOrder[0]);
-      expect(Util.execFile.mock.invocationCallOrder[0]).toBeLessThan(Util.exec.mock.invocationCallOrder[upCall]);
+      expect(detachOrder()).toBeLessThan(orderOf(Util.execFile, 'nft'));
+      expect(orderOf(Util.execFile, 'nft')).toBeLessThan(orderOf(Util.exec, 'wg syncconf'));
+      expect(orderOf(Util.exec, 'wg-quick down')).toBeUndefined();
 
       await wg.enableClient({ clientId: 'client1' });
       const enabledRuleset = Util.execFile.mock.calls.findLast((call) => call[0] === 'nft')[2].input;
       expect(enabledRuleset).toContain('tcp dport 2000');
+    });
+  });
+
+  describe('network rules check', () => {
+    const TABLES = 'table ip wgeasy_dnat\ntable ip6 wgeasy_dnat\ntable inet wgeasy_filter\n';
+    const listing = (output) => Util.exec.mockImplementation(async (cmd) => (cmd === 'nft list tables' ? output : ''));
+    const applied = () => Util.execFile.mock.calls.filter(([cmd]) => cmd === 'nft').length;
+
+    beforeEach(async () => {
+      jest.spyOn(console, 'warn').mockImplementation(() => {});
+      await wg.getConfig();
+    });
+    afterEach(() => console.warn.mockRestore()); // eslint-disable-line no-console
+
+    it('leaves complete rules alone and restores missing tables', async () => {
+      listing(TABLES);
+      await wg.__checkNetworkRules();
+      expect(applied()).toBe(0);
+      listing(TABLES.replace('table inet wgeasy_filter\n', 'table inet wgeasy_filter_old\n'));
+      await wg.__checkNetworkRules();
+      expect(applied()).toBe(1);
+      listing('');
+      await wg.__checkNetworkRules();
+      expect(applied()).toBe(2);
+    });
+
+    it('does not expect the IPv6 table when IPv6 is off', async () => {
+      wg.__serverSettings.enableIpv6 = false;
+      listing(TABLES.replace('table ip6 wgeasy_dnat\n', ''));
+      await wg.__checkNetworkRules();
+      expect(applied()).toBe(0);
+    });
+
+    it('survives an nft failure and stops on shutdown', async () => {
+      Util.exec.mockRejectedValue(new Error('nft crashed'));
+      await expect(wg.__checkNetworkRules()).resolves.toBeUndefined();
+
+      Util.exec.mockResolvedValue('');
+      await wg.init();
+      const clear = jest.spyOn(global, 'clearInterval');
+      await wg.Shutdown();
+      expect(clear).toHaveBeenCalledWith(wg.__rulesTimer);
+      clear.mockRestore();
+    });
+  });
+
+  describe('conntrack limit', () => {
+    it.each([['8192\n', 1], ['131072\n', 0], ['262144\n', 0], ['', 0]])('with max=%j warns %i times', async (max, times) => {
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      Util.exec.mockImplementation(async (cmd) => (cmd.includes('nf_conntrack_max') ? max : ''));
+      await wg.__bringWireGuardUp();
+      expect(warn).toHaveBeenCalledTimes(times);
+      warn.mockRestore();
     });
   });
 
@@ -749,6 +893,13 @@ describe('WireGuard', () => {
       expect(clients[0].online).toBe(true);
     });
 
+    it('spawns one wg process for simultaneous readers', async () => {
+      await wg.getConfig();
+      Util.exec.mockClear();
+      await Promise.all([wg.getClients(), wg.getClients(), wg.getClients()]);
+      expect(Util.exec.mock.calls.filter(([cmd]) => cmd === 'wg show wg0 dump')).toHaveLength(1);
+    });
+
     it('uses a strict capped freshness boundary', async () => {
       await wg.getConfig();
       await wg.updateClientKeepalive({ clientId: 'client1', persistentKeepalive: 65535 });
@@ -763,6 +914,7 @@ describe('WireGuard', () => {
       });
       expect((await wg.getClients())[0].online).toBe(true);
       handshakeSecondsAgo = 540;
+      wg.__dump.at = 0; // expire the shared dump
       expect((await wg.getClients())[0].online).toBe(false);
       nowSpy.mockRestore();
     });
@@ -1000,6 +1152,15 @@ describe('WireGuard', () => {
       expect(await wg.getWebhookConfig()).toEqual({
         configured: true, url: 'https://example.test/hook',
       });
+    });
+
+    it('restarts the interface only for settings that reach wg0.conf', async () => {
+      await wg.getConfig();
+      const restarts = () => Util.exec.mock.calls.filter(([cmd]) => /^wg-quick (down|up)/.test(cmd)).length;
+      await wg.updateServerConfig({ host: '10.0.0.2', defaultDns: '9.9.9.9', portFwdMax: 60000 });
+      expect(restarts()).toBe(0);
+      await wg.updateServerConfig({ mtu: 1380 });
+      expect(restarts()).toBe(2);
     });
 
     it('keeps the recovery journal when the disk rollback fails', async () => {

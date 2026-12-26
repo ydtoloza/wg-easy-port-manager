@@ -4,6 +4,7 @@
 
 const { once } = require('node:events');
 const http = require('node:http');
+const net = require('node:net');
 
 jest.mock('bcryptjs', () => {
   const actual = jest.requireActual('bcryptjs');
@@ -33,6 +34,9 @@ jest.mock('../config', () => ({
 
 jest.mock('../services/WireGuard', () => ({
   getClients: jest.fn().mockResolvedValue([]),
+  createClient: jest.fn().mockResolvedValue({ id: 'client1' }),
+  backupConfiguration: jest.fn().mockResolvedValue('{}'),
+  restoreConfiguration: jest.fn().mockResolvedValue(),
   lookupPeerToken: jest.fn(),
   lookupUserCode: jest.fn(),
   getUserPortal: jest.fn().mockResolvedValue({ name: 'ana', profiles: [] }),
@@ -203,6 +207,112 @@ describe('HTTP server security', () => {
       headers: { Cookie: cookie },
     });
     expect(expired.status).toBe(401);
+  });
+
+  describe('request paths', () => {
+    // fetch() normalizes the path client-side, so send it verbatim.
+    const rawRequest = (path, { method = 'GET', headers = {}, body } = {}) => new Promise((resolve, reject) => {
+      const socket = net.connect(new URL(baseUrl).port, '127.0.0.1');
+      let response = '';
+      socket.setEncoding('latin1');
+      socket.on('data', (chunk) => {
+        response += chunk;
+      });
+      socket.on('error', reject);
+      socket.on('close', () => resolve({
+        status: Number(response.split(' ')[1]),
+        body: response.slice(response.indexOf('\r\n\r\n') + 4),
+      }));
+      const lines = Object.entries({
+        Host: '127.0.0.1',
+        Connection: 'close',
+        ...(body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } : {}),
+        ...headers,
+      }).map(([name, value]) => `${name}: ${value}\r\n`);
+      socket.write(Buffer.from(`${method} ${path} HTTP/1.1\r\n${lines.join('')}\r\n${body || ''}`, 'latin1'));
+    });
+    const variants = (route) => [
+      `/%61pi${route}`,
+      `/%61%70%69${route}`,
+      `/%2561pi${route}`,
+      `/api%2f${route.slice(1)}`,
+      `/%61pi${route}?x=1`,
+      `/%61pi${route}%3f/../../portal/me`,
+      `/%61pi${route}%3F/%2e%2e/%2e%2e/portal/me`,
+      `/%61pi${route}?/../../portal/me`,
+      `//api${route}`,
+      `/./api${route}`,
+      `/x/../api${route}`,
+      `/api/portal/..${route}`,
+      `/api/portal/%2e%2e${route}`,
+      `/\\api${route}`,
+      `/api${route}#/api/portal/me`,
+      `/api${route}\x80`,
+      `http://127.0.0.1/api${route}`,
+      `http://127.0.0.1/%61pi${route}`,
+    ];
+
+    beforeEach(() => jest.clearAllMocks());
+
+    it('never reaches admin reads through a non-plain path', async () => {
+      for (const method of ['GET', 'HEAD', 'OPTIONS']) {
+        for (const path of [...variants('/wireguard/backup'), ...variants('/wireguard/client')]) {
+          // eslint-disable-next-line no-await-in-loop
+          const { status } = await rawRequest(path, { method });
+          expect([method, path, status]).toEqual([method, path, 400]);
+        }
+      }
+      expect(WireGuard.backupConfiguration).not.toHaveBeenCalled();
+      expect(WireGuard.getClients).not.toHaveBeenCalled();
+      expect(WireGuard.lookupUserCode).not.toHaveBeenCalled();
+      expect((await rawRequest('/%61pi/session')).body).toContain('Invalid path');
+    });
+
+    it('never reaches admin writes through a non-plain path, whatever the origin', async () => {
+      for (const headers of [{}, { Origin: 'https://other.example' }]) {
+        for (const path of variants('/wireguard/client')) {
+          // eslint-disable-next-line no-await-in-loop
+          const { status } = await rawRequest(path, { method: 'POST', headers, body: '{"name":"x"}' });
+          expect([path, status]).toEqual([path, 400]);
+        }
+        for (const path of variants('/wireguard/restore')) {
+          // eslint-disable-next-line no-await-in-loop
+          const { status } = await rawRequest(path, { method: 'PUT', headers, body: '{"file":"{}"}' });
+          expect([path, status]).toEqual([path, 400]);
+        }
+      }
+      expect(WireGuard.createClient).not.toHaveBeenCalled();
+      expect(WireGuard.restoreConfiguration).not.toHaveBeenCalled();
+    });
+
+    it('keeps serving plain admin, peer, portal and asset paths', async () => {
+      // Isolated client IP: other tests share the 127.0.0.1 password bucket.
+      const admin = { Authorization: 'correct-password', 'X-Forwarded-For': '198.51.100.201' };
+      expect((await rawRequest('/api/wireguard/backup')).status).toBe(401);
+      expect((await rawRequest('/api/wireguard/backup', { headers: admin })).status).toBe(200);
+      expect(WireGuard.backupConfiguration).toHaveBeenCalledTimes(1);
+      const create = { method: 'POST', body: '{"name":"x"}' };
+      expect((await rawRequest('/api/wireguard/client', { ...create, headers: admin })).status).toBe(200);
+      expect((await rawRequest('/api/wireguard/client', {
+        ...create, headers: { ...admin, Origin: 'https://other.example' },
+      })).status).toBe(403);
+      expect(WireGuard.createClient).toHaveBeenCalledTimes(1);
+
+      WireGuard.lookupPeerToken.mockResolvedValueOnce('client1');
+      expect((await rawRequest('/api/peer/me/', {
+        headers: { Authorization: `Bearer wgpt_${'c'.repeat(64)}` },
+      })).status).toBe(200);
+      WireGuard.lookupUserCode.mockResolvedValueOnce('user1');
+      expect((await rawRequest('/api/portal/profiles/my.client_1-a/qrcode.svg', {
+        headers: { Authorization: 'Bearer ABCD-EFGH-JKMN-PQRS-TVWX' },
+      })).status).toBe(200);
+
+      // Only the path is restricted: the query string may be encoded.
+      for (const path of ['/', '/?next=%2Fa//../b', '/portal.html', '/css/app.css?v=6', '/js/vendor/vue.runtime.min.js']) {
+        // eslint-disable-next-line no-await-in-loop
+        expect([path, (await rawRequest(path)).status]).toEqual([path, 200]);
+      }
+    });
   });
 
   it('rejects oversized bodies before parsing JSON', async () => {
@@ -586,6 +696,18 @@ describe('HTTP server security', () => {
       expect(admin.status).toBe(401);
       expect((await fetch(`${baseUrl}/api/portal/../wireguard/client`, { headers: { Authorization: code } })).status)
         .not.toBe(200);
+    });
+
+    it('caps the requests of one user without affecting others', async () => {
+      const get = async (userId) => {
+        WireGuard.lookupUserCode.mockResolvedValueOnce(userId);
+        return (await fetch(`${baseUrl}/api/portal/me`, { headers: { Authorization: code } })).status;
+      };
+      const statuses = [];
+      for (let i = 0; i < 61; i += 1) statuses.push(await get('busy-user')); // eslint-disable-line no-await-in-loop
+      expect(statuses.slice(0, 60).every((status) => status === 200)).toBe(true);
+      expect(statuses[60]).toBe(429);
+      expect(await get('other-user')).toBe(200);
     });
 
     it('creates profiles and downloads only owned configurations', async () => {
