@@ -5,7 +5,7 @@
   <title>WireGuard · Portal</title>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <link href="./css/app.css?v=6" rel="stylesheet">
+  <link href="./css/app.css?v=7" rel="stylesheet">
   <link rel="icon" type="image/png" href="./img/favicon.png">
   <style>[hidden] { display: none !important; }</style>
   <script>try { var t = localStorage.theme; if (t === 'light' || (t === 'auto' && !matchMedia('(prefers-color-scheme: dark)').matches)) document.documentElement.classList.remove('dark'); } catch (e) {}</script>
@@ -13,13 +13,13 @@
 
 <body>
   <div id="login" class="login" hidden>
-    <h1 style="text-align:center;font-size:22px"><img src="./img/logo.png" width="28" height="28" alt="" style="display:inline;vertical-align:-6px;margin-right:8px" />WireGuard</h1>
-    <form id="login-form" class="box box-body stack" style="padding:16px">
-      <label class="field" style="font-size:14px">Código de acceso
-        <input name="code" class="mono" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX" style="height:36px" required />
+    <h1 style="font-size:32px"><img src="./img/logo.png" width="36" height="36" alt="" style="display:inline;vertical-align:-7px;margin-right:10px" />WireGuard</h1>
+    <form id="login-form" class="box box-body stack">
+      <label class="field">Código de acceso
+        <input name="code" class="mono" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX" required />
       </label>
       <p id="login-error" class="error-box" role="alert" hidden></p>
-      <button type="submit" class="btn btn-primary" style="height:36px">Entrar</button>
+      <button type="submit" class="btn btn-primary">Entrar</button>
       <p class="xsmall muted" style="margin:0">Tu administrador te entrega este código.</p>
     </form>
   </div>
@@ -27,7 +27,7 @@
   <div id="home" hidden>
     <header class="top">
       <div class="top-in">
-        <span class="brand"><img src="./img/logo.png" width="22" height="22" alt="" />WireGuard</span>
+        <span class="brand"><img src="./img/logo.png" width="30" height="30" alt="" />WireGuard</span>
         <span id="user-name" class="grow muted"></span>
         <button id="logout" type="button" class="btn">Salir</button>
       </div>

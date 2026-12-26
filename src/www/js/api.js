@@ -56,13 +56,6 @@ class API {
     });
   }
 
-  async getUiTrafficStats() {
-    return this.call({
-      method: 'get',
-      path: '/ui-traffic-stats',
-    });
-  }
-
   async getChartType() {
     return this.call({
       method: 'get',
