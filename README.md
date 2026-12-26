@@ -20,7 +20,7 @@
 <a name="español"></a>
 ## 🇪🇸 Español
 
-Versión estable actual: `2.5.0`. Consulta [Despliegue en VPS](docs/vps-deployment.md), [CI y releases](docs/ci-and-releases.md) y las [notas de versión](docs/releases/).
+Versión estable actual: `2.6.0`. Consulta [Despliegue en VPS](docs/vps-deployment.md), [CI y releases](docs/ci-and-releases.md) y las [notas de versión](docs/releases/).
 
 > **Aviso**: Este proyecto es un fork especializado del [wg-easy](https://github.com/wg-easy/wg-easy) original de Weejewel. Este fork introduce características avanzadas de red y mejoras en la interfaz que no están presentes en el repositorio original, diseñadas específicamente para usuarios avanzados que requieren una gestión profesional de redireccionamiento de puertos.
 
@@ -65,7 +65,7 @@ volumes:
 
 services:
   wg-easy-port-manager:
-    image: ghcr.io/ydtoloza/wg-easy-port-manager:${IMAGE_TAG:-2.5.0}
+    image: ghcr.io/ydtoloza/wg-easy-port-manager:${IMAGE_TAG:-2.6.0}
     container_name: wg-easy-port-manager
     env_file: .env
     environment:
@@ -98,7 +98,7 @@ Consulta [Despliegue en VPS](docs/vps-deployment.md) para instalación, actualiz
 <a name="english"></a>
 ## 🇺🇸 English
 
-Current stable version: `2.5.0`. See [VPS deployment](docs/vps-deployment.md), [CI and releases](docs/ci-and-releases.md) and the [release notes](docs/releases/).
+Current stable version: `2.6.0`. See [VPS deployment](docs/vps-deployment.md), [CI and releases](docs/ci-and-releases.md) and the [release notes](docs/releases/).
 
 > **Disclaimer**: This project is a specialized fork of the original [wg-easy](https://github.com/wg-easy/wg-easy) by Weejewel. This fork introduces advanced networking features and interface enhancements not present in the upstream repository, specifically tailored for power users requiring advanced port forwarding management.
 
@@ -143,7 +143,7 @@ volumes:
 
 services:
   wg-easy-port-manager:
-    image: ghcr.io/ydtoloza/wg-easy-port-manager:${IMAGE_TAG:-2.5.0}
+    image: ghcr.io/ydtoloza/wg-easy-port-manager:${IMAGE_TAG:-2.6.0}
     container_name: wg-easy-port-manager
     env_file: .env
     environment:
