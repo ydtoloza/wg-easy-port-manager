@@ -246,6 +246,7 @@ new Vue({
     prefersDarkScheme: window.matchMedia('(prefers-color-scheme: dark)'),
     pollTimer: null,
     polling: false,
+    pollFailures: 0,
     refreshGeneration: 0,
 
     chartOptions: {
@@ -743,7 +744,7 @@ new Vue({
           const session = await this.api.getSession();
           this.authenticated = session.authenticated;
           this.requiresPassword = session.requiresPassword;
-          await this.refresh({ updateCharts: this.chartsEnabled });
+          await this.refresh({ updateCharts: this.chartsEnabled }).catch((err) => this.handlePollError(err));
           this.schedulePoll();
         })
         .catch((err) => {
@@ -1166,17 +1167,32 @@ new Vue({
         this.pollTimer = setTimeout(() => this.poll(), delay);
       }
     },
+    // An expired session goes back to the login; anything else is retried and
+    // surfaces as a banner once it stops looking like a blip.
+    handlePollError(err) {
+      console.error(err);
+      if (err.status !== 401) {
+        this.pollFailures += 1;
+        return;
+      }
+      this.pollFailures = 0;
+      this.authenticated = false;
+      this.clients = null;
+      this.showNotifications = false;
+      this.notify(this.$t('ui.sessionExpired'), 'info');
+    },
     async poll() {
       if (this.polling || document.hidden || !this.authenticated) return;
       this.polling = true;
       try {
         await this.refresh({ updateCharts: this.chartsEnabled });
+        this.pollFailures = 0;
         await this.refreshTraffic().catch((err) => console.error(err));
       } catch (err) {
-        console.error(err);
+        this.handlePollError(err);
       } finally {
         this.polling = false;
-        this.schedulePoll();
+        this.schedulePoll(this.pollFailures > 2 ? 5000 : 1000);
       }
     },
     async refreshTraffic() {
@@ -1262,6 +1278,12 @@ new Vue({
       if (document.hidden) clearTimeout(this.pollTimer);
       else this.schedulePoll(0);
     },
+    start() {
+      return this.initialize().catch((err) => {
+        this.handlePollError(err);
+        setTimeout(() => this.start(), 5000);
+      });
+    },
     async initialize() {
       const [session, trafficStats, chartTypeRaw, lang] = await Promise.all([
         this.api.getSession(),
@@ -1281,8 +1303,9 @@ new Vue({
       }
       this.authenticated = session.authenticated;
       this.requiresPassword = session.requiresPassword;
+      this.pollFailures = 0;
       if (this.authenticated) {
-        await this.refresh({ updateCharts: this.chartsEnabled });
+        await this.refresh({ updateCharts: this.chartsEnabled }).catch((err) => this.handlePollError(err));
         // Paint instantly from the persisted window, then replace with live.
         try {
           const cached = JSON.parse(localStorage.getItem('wgTrafficHistory') || 'null');
@@ -1324,7 +1347,7 @@ new Vue({
     document.addEventListener('visibilitychange', this.handleVisibilityChange);
     window.addEventListener('hashchange', this.applyRoute);
     this.applyRoute();
-    this.initialize().catch((err) => this.notify(err.message || err.toString()));
+    this.start();
   },
   beforeDestroy() {
     clearTimeout(this.pollTimer);

@@ -1,6 +1,7 @@
 'use strict';
 
 const childProcess = require('child_process');
+const fs = require('node:fs/promises');
 
 const RULE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -54,6 +55,26 @@ module.exports = class Util {
 
   static isValidRuleId(value) {
     return typeof value === 'string' && RULE_ID_RE.test(value);
+  }
+
+  // Ports the host itself serves on a non-loopback address (SSH, the panel, a
+  // proxy...). With host networking /proc/net shows the host's sockets.
+  static async listeningPorts() {
+    const ports = { tcp: new Set(), udp: new Set() };
+    await Promise.all(['tcp', 'tcp6', 'udp', 'udp6'].map(async (table) => {
+      const raw = await fs.readFile(`/proc/net/${table}`, 'utf8').catch(() => '');
+      const proto = table.slice(0, 3);
+      const listening = proto === 'tcp' ? '0A' : '07';
+      for (const line of raw.split('\n').slice(1)) {
+        const [, local, , state] = line.trim().split(/\s+/);
+        if (state !== listening) continue;
+        const [address, port] = local.split(':');
+        // Hex, little-endian per word: 127.0.0.0/8 (also v4-mapped) and ::1.
+        if (/^(0{16}FFFF0000)?[0-9A-F]{6}7F$/.test(address) || /^0{24}01000000$/.test(address)) continue;
+        ports[proto].add(parseInt(port, 16));
+      }
+    }));
+    return ports;
   }
 
   static async exec(cmd, {
@@ -124,6 +145,8 @@ module.exports = class Util {
         }
         resolve(Buffer.concat(stdout).toString('utf8').trim());
       });
+      // A command may exit without reading its input; the exit code decides.
+      child.stdin.on('error', () => {});
       child.stdin.end(input);
     });
   }

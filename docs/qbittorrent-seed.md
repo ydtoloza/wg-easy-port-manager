@@ -15,10 +15,10 @@ sudo bash scripts/host-tune.sh --check
 # Verifica BBR activo:
 sysctl net.ipv4.tcp_congestion_control   # debe ser bbr
 lsmod | grep bbr
-cat /proc/sys/net/netfilter/nf_conntrack_max  # 262144
+cat /proc/sys/net/netfilter/nf_conntrack_max  # 131072
 ```
 
-Si ves `table full, dropping packet` en `dmesg`, ya estabas saturando conntrack. El script sube de `65536 -> 262144` y aplica `fq`, `rmem/wmem 16M`, `udp_mem`, `netdev_max_backlog 5000`.
+Si ves `table full, dropping packet` en `dmesg`, ya estabas saturando conntrack. El script sube el límite a `131072` (con `hashsize` 32768, persistente tras reiniciar) y aplica `fq`, `rmem/wmem 16M`, `netdev_max_backlog 5000`.
 
 ### MTU correcto (evita fragmentación WireGuard)
 
@@ -125,12 +125,12 @@ wg show wg0  # latest handshake < 2m, transfer crece
 
 | Síntoma | Causa probable | Fix |
 |---|---|---|
-| `dmesg` `nf_conntrack: table full` | `max 65536` insuficiente | `host-tune.sh --apply` -> 262144 |
+| `dmesg` `nf_conntrack: table full` | `nf_conntrack_max` insuficiente | `host-tune.sh --apply` -> 131072 |
 | `ping -M do -s 1380` frag | `MTU 1420` > path | `WG_MTU=1280` en `.env` |
 | Tracker `No conectable` | DNAT no aplicado / firewall host | `nft list table ip wgeasy_dnat` vacío -> revisa `WG_PORT_FWD_MIN/MAX` `src/config.js:25` |
 | Subida picos/dientes sierra | Sin BBR, `default_qdisc pfifo_fast` | `sysctl tcp_congestion_control=bbr`, `default_qdisc=fq` |
 | `wg show` handshake viejo >5m | `PersistentKeepalive 0` + NAT peer | Deja `25` |
-| Velocidad baja solo con muchos torrents | `MaxConnections` muy alto -> churn conntrack | Baja a `800` globales, `60s udp_timeout` ya en tune |
+| Velocidad baja solo con muchos torrents | `MaxConnections` muy alto -> churn conntrack | Baja a `800` globales, `30s udp_timeout` ya en tune |
 
 ## 7. Notas de implementación del fork
 

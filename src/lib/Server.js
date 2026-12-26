@@ -59,6 +59,8 @@ const MAX_ACTIVE_PASSWORD_CHECKS_TOTAL = 64;
 const MAX_ACTIVE_PEER_TOKEN_CHECKS_PER_IP = 16;
 const MAX_ACTIVE_PEER_TOKEN_CHECKS_TOTAL = 128;
 const SESSION_COOKIE_NAME = 'connect.sid';
+// Slash-separated, non-empty segments of plain characters, never '.' or '..'.
+const PLAIN_PATH_RE = /^\/(?:(?!\.{1,2}(?:\/|$))[\w.-]+(?:\/|$))*$/;
 
 // In-memory login rate limiter (key: client IP)
 const loginAttempts = new Map();
@@ -69,6 +71,23 @@ const peerTokenAttempts = new Map();
 let activePasswordChecksTotal = 0;
 let activePeerTokenChecksTotal = 0;
 const activePeerTokenChecksByIp = new Map();
+
+// A valid access code is still untrusted: each portal call reads clients and
+// may write the configuration, so cap what one user can ask per minute.
+const PORTAL_MAX_REQUESTS = 60;
+const PORTAL_WINDOW_MS = 60 * 1000;
+const portalRequests = new Map(); // userId -> { count, resetAt }, bounded by the user list
+
+const allowPortalRequest = (userId) => {
+  const now = Date.now();
+  let entry = portalRequests.get(userId);
+  if (!entry || now >= entry.resetAt) {
+    entry = { count: 0, resetAt: now + PORTAL_WINDOW_MS };
+    portalRequests.set(userId, entry);
+  }
+  entry.count += 1;
+  return entry.count <= PORTAL_MAX_REQUESTS;
+};
 
 const getAttemptEntry = (table, key) => {
   const now = Date.now();
@@ -323,6 +342,16 @@ module.exports = class Server {
     const app = createApp({ onError: handleRequestError });
     this.app = app;
 
+    // The gates below and the router must read the same path, so only plain paths are served.
+    app.use(fromNodeMiddleware((req, res, next) => {
+      if (PLAIN_PATH_RE.test(req.url.split('?')[0])) {
+        return next();
+      }
+      res.statusCode = 400;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ error: 'Invalid path' }));
+    }));
+
     app.use(fromNodeMiddleware(expressSession({
       name: SESSION_COOKIE_NAME,
       secret: SESSION_SECRET,
@@ -525,6 +554,12 @@ module.exports = class Server {
             res.statusCode = 401;
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify({ error: 'Invalid access code' }));
+            return;
+          }
+          if (!allowPortalRequest(userId)) {
+            res.statusCode = 429;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: 'Too many requests, try again in a minute' }));
             return;
           }
           req.wgpmUserId = userId;
@@ -1002,7 +1037,6 @@ module.exports = class Server {
       // gate above applies. Peer tokens never reach these routes.
       .get('/api/traffic/realtime', defineEventHandler(async () => {
         TrafficStats.start();
-        await TrafficStats.tick().catch(() => {});
         return TrafficStats.getRealtime();
       }))
       .get('/api/traffic/history', defineEventHandler(async (event) => {

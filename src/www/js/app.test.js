@@ -840,3 +840,56 @@ describe('views and client list', () => {
     expect(owners.c).toBeUndefined();
   });
 });
+
+describe('session and connection loss', () => {
+  const makeState = (options, refreshError) => ({
+    ...options.data,
+    ...options.methods,
+    authenticated: true,
+    clients: [client()],
+    refresh: jest.fn().mockRejectedValue(refreshError),
+    refreshTraffic: jest.fn().mockResolvedValue(),
+    schedulePoll: jest.fn(),
+    notify: jest.fn(),
+    $t: (key) => key,
+  });
+
+  beforeEach(() => jest.spyOn(console, 'error').mockImplementation(() => {}));
+  afterEach(() => jest.restoreAllMocks());
+
+  it('returns to the login when the session expired', async () => {
+    const options = loadAppOptions();
+    const state = makeState(options, Object.assign(new Error('Not Logged In'), { status: 401 }));
+    await state.poll();
+    expect(state.authenticated).toBe(false);
+    expect(state.clients).toBeNull();
+    expect(state.notify).toHaveBeenCalledWith('ui.sessionExpired', 'info');
+  });
+
+  it('keeps polling, slower, while the server is unreachable and recovers', async () => {
+    const options = loadAppOptions();
+    const state = makeState(options, new Error('Failed to fetch'));
+    for (let i = 0; i < 3; i += 1) await state.poll(); // eslint-disable-line no-await-in-loop
+    expect(state.authenticated).toBe(true);
+    expect(state.pollFailures).toBe(3);
+    expect(state.schedulePoll).toHaveBeenLastCalledWith(5000);
+
+    state.refresh.mockResolvedValue();
+    await state.poll();
+    expect(state.pollFailures).toBe(0);
+    expect(state.schedulePoll).toHaveBeenLastCalledWith(1000);
+  });
+
+  it('starts polling even when the first load fails', async () => {
+    const options = loadAppOptions();
+    const state = makeState(options, new Error('Failed to fetch'));
+    state.api = {
+      getSession: jest.fn().mockResolvedValue({ authenticated: true, requiresPassword: true }),
+      getUiTrafficStats: jest.fn().mockResolvedValue(true),
+      getChartType: jest.fn().mockResolvedValue(0),
+      getLang: jest.fn().mockResolvedValue(null),
+    };
+    await state.initialize();
+    expect(state.schedulePoll).toHaveBeenCalled();
+  });
+});

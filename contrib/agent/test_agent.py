@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -329,6 +330,25 @@ class TestReconcile(unittest.TestCase):
         self.assertEqual(store.state, state(seq=4, ext_port=21000, int_port=6000, rule_id="low"))
         self.assertTrue(connector.requests[-1][1].endswith("/low/probe"))
 
+    def test_new_lower_rule_does_not_replace_the_applied_rule(self):
+        seeding = {"id": "seed", "extPort": 20000, "intPort": 12345}
+        ssh = {"id": "ssh", "extPort": 2222, "intPort": 22}
+        connector = FakeConnector()
+        connector.respond_json(profile(rules=[ssh, seeding]))
+        adapter = FakeAdapter(current_port=12345)
+        initial = state(seq=4, ext_port=20000, int_port=12345, rule_id="seed")
+        instance, _, store = make_agent(adapter=adapter, connector=connector, initial=initial)
+        instance.reconcile()
+        self.assertEqual(adapter.set_calls, [])
+        self.assertEqual(store.state, initial)
+
+        # Once the applied rule is gone, the lowest remaining one is used.
+        for _ in range(2):
+            connector.respond_json(profile(rules=[ssh]))
+        connector.respond_json({"verdict": "ok"})
+        instance.reconcile()
+        self.assertEqual(adapter.set_calls, [22])
+
     def test_non_selected_add_or_update_keeps_authoritative_lowest_rule(self):
         rules = [
             {"id": "low", "extPort": 21000, "intPort": 6000},
@@ -556,6 +576,30 @@ class TestStateStore(unittest.TestCase):
     def test_missing_file_has_complete_default_state(self):
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(StateStore(os.path.join(directory, "missing")).load(), state())
+
+
+class TestPoller(unittest.TestCase):
+    def test_reconciles_at_startup_and_survives_unexpected_errors(self):
+        calls = []
+        done = threading.Event()
+
+        class Reconciler:
+            def reconcile(self):
+                calls.append("reconcile")
+                raise ValueError("unexpected profile")
+
+        def sleep(seconds):
+            calls.append(seconds)
+            if len(calls) == 4:
+                done.set()
+                raise SystemExit  # ends the poller thread
+
+        with mock.patch.object(agent.time, "sleep", sleep), \
+                mock.patch("http.server.ThreadingHTTPServer") as server, \
+                self.assertLogs(level="ERROR"):
+            server.return_value.serve_forever.side_effect = lambda: done.wait(5)
+            agent.serve(make_config(), Reconciler())
+        self.assertEqual(calls, ["reconcile", 60, "reconcile", 60])
 
 
 if __name__ == "__main__":
