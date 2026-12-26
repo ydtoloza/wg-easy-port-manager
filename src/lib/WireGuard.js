@@ -2323,9 +2323,11 @@ Endpoint = ${this.__serverSettings.host}:${this.__serverSettings.configPort}`;
       for (const rule of client.portForwards) {
         const protocols = rule.proto === 'both' ? ['tcp', 'udp'] : [rule.proto];
         for (const protocol of protocols) {
-          commands.push(`add rule ip wgeasy_dnat prerouting ${protocol} dport ${rule.extPort} dnat to ${peerIP}:${rule.intPort}`);
+          // Only traffic addressed to this host: otherwise a peer connecting to
+          // the same port of a remote server would be sent to this peer instead.
+          commands.push(`add rule ip wgeasy_dnat prerouting fib daddr type local ${protocol} dport ${rule.extPort} dnat to ${peerIP}:${rule.intPort}`);
           if (peerIPv6) {
-            commands.push(`add rule ip6 wgeasy_dnat prerouting ${protocol} dport ${rule.extPort} dnat to [${peerIPv6}]:${rule.intPort}`);
+            commands.push(`add rule ip6 wgeasy_dnat prerouting fib daddr type local ${protocol} dport ${rule.extPort} dnat to [${peerIPv6}]:${rule.intPort}`);
           }
         }
       }

@@ -56,7 +56,7 @@ Trackers privados exigen peer conectable (open port). En la UI por peer:
 
 * Protocolo: `Both (TCP+UDP)` - qBittorrent usa TCP para BitTorrent y uTP/UDP mejora.
 * `External port == Internal port` (ej `42150 -> 42150`) para simplificar announce.
-* Un solo puerto por peer, único en toda la tabla. Si usas `both`, se crean 2 reglas nft: `ip wgeasy_dnat prerouting tcp dport 42150 dnat to 10.8.0.2:42150` y la de `ip6` si hay IPv6 `src/lib/WireGuard.js:1412`.
+* Un solo puerto por peer, único en toda la tabla. Si usas `both`, se crean 2 reglas nft: `ip wgeasy_dnat prerouting fib daddr type local tcp dport 42150 dnat to 10.8.0.2:42150` y la de `ip6` si hay IPv6 `src/lib/WireGuard.js:1412`.
 
 Verifica:
 
