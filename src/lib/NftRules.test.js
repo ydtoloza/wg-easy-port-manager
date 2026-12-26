@@ -55,6 +55,15 @@ describe('NftRules', () => {
     })).toBe(true);
   });
 
+  it('parses rules limited to local destinations', () => {
+    const local = { match: { op: '==', left: { fib: { result: 'type', flags: ['daddr'] } }, right: 'local' } };
+    expect(parseDnatRules(table([[local, dport('tcp', 6884, '=='), dnat('10.8.0.5', 6884)]]))).toEqual([
+      {
+        protocol: 'tcp', dport: 6884, addr: '10.8.0.5', port: 6884,
+      },
+    ]);
+  });
+
   it('ignores rules without both a dport match and a dnat target', () => {
     const json = table([
       [dport('tcp', 2000)],

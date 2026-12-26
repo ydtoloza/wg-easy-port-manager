@@ -328,7 +328,8 @@ describe('WireGuard', () => {
 
       await wg.enableClient({ clientId: 'client1' });
       const enabledRuleset = Util.execFile.mock.calls.findLast((call) => call[0] === 'nft')[2].input;
-      expect(enabledRuleset).toContain('tcp dport 2000');
+      expect(enabledRuleset).toContain('ip wgeasy_dnat prerouting fib daddr type local tcp dport 2000 dnat to 10.8.0.2:');
+      expect(enabledRuleset).toContain('ip6 wgeasy_dnat prerouting fib daddr type local tcp dport 2000 dnat to [');
     });
   });
 
