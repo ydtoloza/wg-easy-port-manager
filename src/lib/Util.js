@@ -145,6 +145,8 @@ module.exports = class Util {
         }
         resolve(Buffer.concat(stdout).toString('utf8').trim());
       });
+      // A command may exit without reading its input; the exit code decides.
+      child.stdin.on('error', () => {});
       child.stdin.end(input);
     });
   }

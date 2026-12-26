@@ -29,3 +29,17 @@ describe('Util.listeningPorts', () => {
     expect([...ports.udp]).toEqual([5353]);
   });
 });
+
+describe('Util.execFile', () => {
+  const { platform } = process;
+  beforeAll(() => Object.defineProperty(process, 'platform', { value: 'linux' }));
+  afterAll(() => Object.defineProperty(process, 'platform', { value: platform }));
+
+  it('settles by exit code when the command never reads its input', async () => {
+    const run = (code) => Util.execFile(process.execPath, ['-e', `process.exit(${code})`], {
+      input: 'x'.repeat(4 * 1024 * 1024), log: false,
+    });
+    await expect(run(0)).resolves.toBe('');
+    await expect(run(3)).rejects.toThrow('exited with code 3');
+  });
+});
