@@ -234,26 +234,7 @@ describe('port-forward UI state', () => {
   });
 });
 
-describe('traffic side panel', () => {
-  it('shows the panel by default and toggles with persistence', () => {
-    const options = loadAppOptions();
-    expect(options.data.uiShowTraffic).toBe(true);
-
-    localStorageMock.setItem.mockClear();
-    const state = {
-      uiShowTraffic: true,
-      refreshTraffic: jest.fn().mockResolvedValue(),
-    };
-    options.methods.toggleTraffic.call(state);
-    expect(state.uiShowTraffic).toBe(false);
-    expect(localStorageMock.setItem).toHaveBeenCalledWith('uiShowTraffic', '0');
-    expect(state.refreshTraffic).not.toHaveBeenCalled();
-    options.methods.toggleTraffic.call(state);
-    expect(state.uiShowTraffic).toBe(true);
-    expect(localStorageMock.setItem).toHaveBeenLastCalledWith('uiShowTraffic', '1');
-    expect(state.refreshTraffic).toHaveBeenCalledTimes(1);
-  });
-
+describe('traffic', () => {
   it('defaults to the dark theme and toggles between dark and light', () => {
     const stored = localStorageMock.theme;
     delete localStorageMock.theme; // no saved preference
@@ -288,23 +269,21 @@ describe('traffic side panel', () => {
     expect(options.computed.trafficStats.call({ trafficBw: [] }).download.total).toBe(0);
   });
 
-  it('auto-shows the panel when UI_TRAFFIC_STATS is on and no pref stored', async () => {
+  it('reads the live rates from the realtime window, whatever the range', () => {
     const options = loadAppOptions();
-    const state = {
-      ...options.data,
-      api: {
-        getSession: jest.fn().mockResolvedValue({ authenticated: false, requiresPassword: true }),
-        getUiTrafficStats: jest.fn().mockResolvedValue(true),
-        getChartType: jest.fn().mockResolvedValue(0),
-        getLang: jest.fn().mockResolvedValue(null),
-      },
-      refresh: jest.fn().mockResolvedValue(),
-      schedulePoll: jest.fn(),
-    };
-    await options.methods.initialize.call(state);
-    expect(state.uiTrafficStats).toBe(true);
-    expect(state.uiShowTraffic).toBe(true);
-    expect(state.refresh).not.toHaveBeenCalled();
+    const traffic = { history: { wg0: [{ t: 1, rx: 1, tx: 2 }, { t: 2, rx: 30, tx: 400 }] } };
+    expect(options.computed.trafficNow.call({ traffic, trafficRange: '30d' })).toEqual({ download: 400, upload: 30 });
+    expect(options.computed.trafficNow.call({ traffic: null })).toEqual({ download: null, upload: null });
+  });
+
+  it('shows each client the rate of its own peer, or a dash when unknown', () => {
+    const options = loadAppOptions();
+    const state = { traffic: { peers: [{ id: 'KEY', rxSpeed: 10, txSpeed: 2000 }] }, fmtSpeed: options.methods.fmtSpeed };
+    const rate = (c) => options.methods.clientRate.call(state, c);
+    // What the server transmits is what the client downloads.
+    expect(rate({ enabled: true, publicKey: 'KEY' })).toEqual({ download: '2 KB/s', upload: '10 B/s' });
+    expect(rate({ enabled: true, publicKey: 'OTHER' })).toEqual({ download: '—', upload: '—' });
+    expect(rate({ enabled: false, publicKey: 'KEY' })).toEqual({ download: '—', upload: '—' });
   });
 
   it('builds bandwidth series, peaks and totals text', () => {
@@ -358,7 +337,7 @@ describe('traffic side panel', () => {
     };
     expect(options.computed.trafficBw.call(state)).toEqual(snapshot.wg0);
     expect(options.computed.trafficAvg.call({ ...state, trafficBw: snapshot.wg0 })).toEqual({ rx: 7000, tx: 700 });
-    expect(options.computed.trafficCpuSeries.call(state)[0].data).toEqual([{ x: 1, y: 50 }]);
+    expect(options.computed.trafficCpuSeries.call({ ...state, $t: (key) => key })[0].data).toEqual([{ x: 1, y: 50 }]);
 
     state.trafficRange = 'realtime';
     expect(options.computed.trafficBw.call(state)).toEqual([{ t: 2, rx: 100, tx: 10 }]);
@@ -642,29 +621,69 @@ describe('port-forwarding panel persistence', () => {
   });
 });
 
-describe('reachability dot', () => {
-  it('maps probe verdicts to dot colors', () => {
-    const options = loadAppOptions();
+describe('reachability', () => {
+  it('maps probe verdicts to a group and a status mark', () => {
+    const { methods } = loadAppOptions();
+    const map = (verdict) => [methods.verdictGroup(verdict), methods.verdictIcon.call(methods, verdict)];
+    expect(map('ok')).toEqual(['ok', 'ok']);
+    expect(map('dnat-local')).toEqual(['ok', 'warn']);
+    expect(map('unreachable')).toEqual(['problems', 'bad']);
+    expect(map('rule-missing')).toEqual(['problems', 'bad']);
+    expect(map('tunnel-down')).toEqual(['problems', 'bad']);
+    expect(map('indeterminate')).toEqual(['unknown', 'none']);
+    expect(map(null)).toEqual(['unknown', 'none']);
+  });
+
+  it('lets the live client state win over the last probe', () => {
+    const { methods } = loadAppOptions();
+    const state = { ...methods, forwardingEnabled: true, lastProbeVerdict: { 'c:r': { verdict: 'ok', at: 1 }, 'c:old': { verdict: 'tunnel-down', at: 1 } } };
+    const verdict = (c, id = 'r') => methods.ruleVerdict.call(state, {
+      id: 'c', enabled: true, online: true, ...c,
+    }, { id });
+    expect(verdict({})).toBe('ok');
+    expect(verdict({ online: false })).toBe('tunnel-down');
+    expect(verdict({ enabled: false })).toBeNull();
+    expect(verdict({}, 'old')).toBeNull(); // back online: the old "offline" result is void
+    state.forwardingEnabled = false;
+    expect(verdict({ online: false })).toBeNull();
+  });
+
+  it('describes one problem and opens it, or counts several and opens the list', () => {
+    const { methods, computed } = loadAppOptions();
+    const row = (verdict) => ({ client: { id: 'c', name: 'pc' }, rule: { extPort: 3389 }, verdict });
     const state = {
-      lastProbeVerdict: {
-        'c:r-ok': { verdict: 'ok', at: 1 },
-        'c:r-bad': { verdict: 'unreachable', at: 1 },
-        'c:r-miss': { verdict: 'rule-missing', at: 1 },
-        'c:r-local': { verdict: 'dnat-local', at: 1 },
-        'c:r-off': { verdict: 'tunnel-down', at: 1 },
-        'c:r-udp': { verdict: 'indeterminate', at: 1 },
-      },
-      probeVerdictFor: options.methods.probeVerdictFor,
-      $t: (key) => key,
+      portProblems: [row('tunnel-down')], jumpToPeer: jest.fn(), scheduleAutoProbe: jest.fn(), navigate: jest.fn(), $t: (key) => key,
     };
-    expect(options.methods.probeDotClass.call(state, 'c', 'r-ok')).toBe('dot-ok');
-    expect(options.methods.probeDotClass.call(state, 'c', 'r-bad')).toBe('dot-bad');
-    expect(options.methods.probeDotClass.call(state, 'c', 'r-miss')).toBe('dot-bad');
-    expect(options.methods.probeDotClass.call(state, 'c', 'r-local')).toBe('dot-warn');
-    expect(options.methods.probeDotClass.call(state, 'c', 'r-off')).toBe('dot-off');
-    expect(options.methods.probeDotClass.call(state, 'c', 'r-udp')).toBe('dot-off');
-    expect(options.methods.probeDotClass.call(state, 'c', 'r-none')).toBe('dot-off');
-    expect(options.methods.probeDotTitle.call(state, { id: 'c' }, { id: 'r-ok' })).toBe('networkPolicy.verdictTitle');
+    expect(computed.problemText.call(state)).toBe('ui.problemOffline');
+    methods.reviewProblems.call(state);
+    expect(state.jumpToPeer).toHaveBeenCalledWith('c');
+    expect(state.scheduleAutoProbe).toHaveBeenCalledTimes(1);
+
+    state.portProblems = [row('unreachable'), row('tunnel-down')];
+    expect(computed.problemText.call(state)).toBe('ui.problemMany');
+    methods.reviewProblems.call(state);
+    expect(state.allPortsStatus).toBe('problems');
+    expect(state.navigate).toHaveBeenCalledWith('ports');
+  });
+
+  it('probes the client on screen even if it was never opened', async () => {
+    const options = loadAppOptions();
+    const [shown, other] = [client(), { ...client(), id: 'client2' }];
+    const state = {
+      forwardingEnabled: true,
+      clients: [shown, other],
+      selectedClient: shown,
+      expandedPfClients: {},
+      lastProbeAt: {},
+      lastProbeVerdict: {},
+      api: { probePortForward: jest.fn().mockResolvedValue({ verdict: 'ok' }) },
+      isPfExpanded: options.methods.isPfExpanded,
+      $set(target, key, value) {
+        target[key] = value;
+      },
+    };
+    await options.methods.runAutoProbe.call(state);
+    expect(state.api.probePortForward.mock.calls).toEqual([[{ clientId: 'client1', ruleId: 'rule1' }]]);
   });
 
   it('lists probe entries newest first for the notification panel', () => {
@@ -695,11 +714,16 @@ describe('reachability dot', () => {
 
 describe('all-ports consolidated view', () => {
   function portsState(options) {
-    return {
+    const state = {
+      ...options.methods,
+      forwardingEnabled: true,
+      $t: (key) => key,
       clients: [
         {
           id: 'a',
           name: 'alpha',
+          enabled: true,
+          online: true,
           portForwards: [{
             id: 'r1', proto: 'tcp', extPort: 8080, intPort: 80,
           }],
@@ -707,6 +731,8 @@ describe('all-ports consolidated view', () => {
         {
           id: 'b',
           name: 'beta',
+          enabled: true,
+          online: true,
           portForwards: [
             {
               id: 'r2', proto: 'udp', extPort: 27015, intPort: 27015,
@@ -725,15 +751,19 @@ describe('all-ports consolidated view', () => {
       allPortsProto: 'all',
       allPortsStatus: 'all',
     };
+    state.portRows = options.computed.portRows.call(state);
+    return state;
   }
 
-  it('aggregates every rule with its verdict, sorted by external port', () => {
+  it('aggregates every rule with its verdict, problems first, then by external port', () => {
     const options = loadAppOptions();
     const rows = options.computed.allPortsRows.call(portsState(options));
-    expect(rows.map((row) => row.rule.extPort)).toEqual([8080, 27015, 51413].sort((x, y) => x - y));
-    expect(rows[0].verdict).toBe('ok');
+    expect(rows.map((row) => row.rule.extPort)).toEqual([27015, 8080, 51413]);
+    expect(rows[1].verdict).toBe('ok');
     expect(rows.find((row) => row.rule.id === 'r3').verdict).toBeNull();
     expect(options.computed.totalPortRules.call(portsState(options))).toBe(3);
+    const counts = options.computed.portFilters.call(portsState(options)).map(({ id, count }) => [id, count]);
+    expect(counts).toEqual([['all', 3], ['problems', 1], ['ok', 1], ['unknown', 1]]);
   });
 
   it('filters by search text, protocol and probe status', () => {
@@ -785,7 +815,7 @@ describe('views and client list', () => {
   it('maps the hash to the current view and navigates by setting it', () => {
     const location = { hash: '' };
     const options = loadAppOptions({ location });
-    const state = { view: null, viewClientId: null };
+    const state = { view: null, viewClientId: null, resetServerConfig: jest.fn() };
     const route = (hash) => {
       location.hash = hash;
       options.methods.applyRoute.call(state);
@@ -794,11 +824,18 @@ describe('views and client list', () => {
     expect(route('')).toEqual(['panel', null]);
     expect(route('#/ports')).toEqual(['ports', null]);
     expect(route('#/users')).toEqual(['users', null]);
+    expect(route('#/traffic')).toEqual(['traffic', null]);
+    expect(state.resetServerConfig).not.toHaveBeenCalled();
+    expect(route('#/server')).toEqual(['server', null]);
+    expect(state.resetServerConfig).toHaveBeenCalledTimes(1);
     expect(route('#/client/a%2Fb')).toEqual(['client', 'a/b']);
     expect(route('#/unknown')).toEqual(['panel', null]);
 
     state.applyRoute = jest.fn();
-    location.hash = '';
+    options.methods.navigate.call(state, 'ports');
+    expect(location.hash).toBe('#/ports');
+    options.methods.navigate.call(state, 'panel');
+    expect(location.hash).toBe('');
     options.methods.navigate.call(state, 'client', 'a/b');
     expect(location.hash).toBe('#/client/a%2Fb');
     // Same hash: no hashchange event will fire, so the route is applied directly.
@@ -829,6 +866,14 @@ describe('views and client list', () => {
     expect(options.computed.onlineCount.call({ clients })).toBe(1);
     expect(options.computed.viewClient.call({ clients, viewClientId: 'b' }).name).toBe('laptop');
     expect(options.computed.viewClient.call({ clients, viewClientId: 'zz' })).toBeNull();
+    const counts = options.computed.clientFilters.call({ clients, onlineCount: 1, $t: (key) => key }).map((f) => f.count);
+    expect(counts).toEqual([3, 1, 1, 1]);
+    // Side panel: the routed client; without one, the first; never another when it is gone.
+    const selected = (state) => options.computed.selectedClient.call({ clients, ...state });
+    expect(selected({ viewClientId: null })).toBe(clients[0]);
+    expect(selected({ viewClientId: 'b', viewClient: clients[1] })).toBe(clients[1]);
+    expect(selected({ viewClientId: 'zz', viewClient: null })).toBeNull();
+    expect(selected({ clients: null, viewClientId: null })).toBeNull();
   });
 
   it('maps each linked client to its user', () => {
@@ -838,6 +883,54 @@ describe('views and client list', () => {
     expect(owners.a.name).toBe('ana');
     expect(owners.b.id).toBe('u1');
     expect(owners.c).toBeUndefined();
+  });
+});
+
+describe('server settings', () => {
+  function serverState(options, result) {
+    return {
+      ...options.data,
+      ...options.methods,
+      forwardingEnabled: true,
+      publicServerConfig: { host: 'old', forwardingEnabled: true },
+      serverConfigEdit: { host: 'new', forwardingEnabled: true },
+      api: { updateServerConfig: result },
+      notify: jest.fn(),
+      refresh: jest.fn().mockResolvedValue(),
+      scheduleAutoProbe: jest.fn(),
+      $t: (key) => key,
+    };
+  }
+
+  it('saves the form without touching the kill switch, and keeps edits when it fails', async () => {
+    const options = loadAppOptions();
+    const save = jest.fn().mockRejectedValueOnce(new Error('bad host')).mockResolvedValue({ host: 'new', forwardingEnabled: true });
+    const state = serverState(options, save);
+    state.saveServerConfig();
+    await new Promise(setImmediate);
+    expect(save).toHaveBeenCalledWith({ host: 'new' });
+    expect(state.notify).toHaveBeenLastCalledWith('bad host');
+    expect(state.serverConfigEdit.host).toBe('new');
+    expect(state.serverConfigSaving).toBe(false);
+
+    state.saveServerConfig();
+    await new Promise(setImmediate);
+    expect(state.publicServerConfig.host).toBe('new');
+    expect(state.notify).toHaveBeenLastCalledWith('server.saved', 'success');
+  });
+
+  it('asks before disabling port forwarding and sends only that change', async () => {
+    const confirm = jest.fn().mockReturnValueOnce(false).mockReturnValue(true);
+    const options = loadAppOptions({ confirm });
+    const save = jest.fn().mockResolvedValue({ host: 'old', forwardingEnabled: false });
+    const state = serverState(options, save);
+    state.toggleForwarding();
+    expect(save).not.toHaveBeenCalled();
+    state.toggleForwarding();
+    await new Promise(setImmediate);
+    expect(save).toHaveBeenCalledWith({ forwardingEnabled: false });
+    expect(state.forwardingEnabled).toBe(false);
+    expect(state.serverConfigEdit.host).toBe('new'); // unsaved form edits survive
   });
 });
 
@@ -885,7 +978,6 @@ describe('session and connection loss', () => {
     const state = makeState(options, new Error('Failed to fetch'));
     state.api = {
       getSession: jest.fn().mockResolvedValue({ authenticated: true, requiresPassword: true }),
-      getUiTrafficStats: jest.fn().mockResolvedValue(true),
       getChartType: jest.fn().mockResolvedValue(0),
       getLang: jest.fn().mockResolvedValue(null),
     };

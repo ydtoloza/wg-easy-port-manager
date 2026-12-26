@@ -43,15 +43,37 @@ const CHART_COLORS = {
 };
 
 // Traffic palette, validated for colour-blind separation on both surfaces
-// (same values as the CSS tokens --rx/--tx/--fg-muted in www/src/css/app.css).
+// (same values as the CSS tokens --rx/--tx/--fg-muted/--border in www/src/css/app.css).
 const THEME_COLORS = {
   light: {
-    download: '#0969da', upload: '#d4570f', muted: '#59636e', grid: '#eff2f5', text: '#59636e',
+    download: '#1f5fc4', upload: '#b86a08', muted: '#655a5b', grid: '#dcd5d5', text: '#655a5b',
   },
   dark: {
-    download: '#4493f8', upload: '#e0712c', muted: '#a1a1a1', grid: '#1a1a1a', text: '#a1a1a1',
+    download: '#5b9bf0', upload: '#d18a2c', muted: '#b9aeaf', grid: '#433a3b', text: '#b9aeaf',
   },
 };
+
+// Status marks differ by shape, not only by colour.
+const STATUS_ICONS = {
+  ok: 'M6 1a5 5 0 1 0 0 10A5 5 0 0 0 6 1z',
+  off: 'M6 1a5 5 0 1 0 0 10A5 5 0 0 0 6 1zM6 3a3 3 0 1 1 0 6A3 3 0 0 1 6 3z',
+  none: 'M1.5 5h9v2h-9z',
+  bad: 'M6 .8 11.6 11H.4z',
+};
+STATUS_ICONS.warn = STATUS_ICONS.bad;
+
+const StatusIcon = {
+  functional: true,
+  props: { kind: { type: String, default: 'none' } },
+  render: (h, { props }) => h('svg', {
+    class: ['sicon', `sicon-${props.kind}`],
+    attrs: { viewBox: '0 0 12 12', 'aria-hidden': 'true' },
+  }, [h('path', { attrs: { d: STATUS_ICONS[props.kind], fill: 'currentColor', 'fill-rule': 'evenodd' } })]),
+};
+
+// From this width on, the list and the selected client sit side by side (same
+// breakpoint as .split in www/src/css/app.css).
+const SPLIT_QUERY = '(min-width: 1200px)';
 
 // Ports the random generator must never suggest even though they sit in the
 // dynamic range: popular services an admin will plausibly run on the host
@@ -130,6 +152,7 @@ new Vue({
   staticRenderFns: appTemplate.staticRenderFns,
   components: {
     apexchart: VueApexCharts,
+    'status-icon': StatusIcon,
   },
   i18n,
   data: {
@@ -171,9 +194,7 @@ new Vue({
     toasts: [],
     toastId: 0,
 
-    // Server config (global IP settings)
-    showServerConfig: false,
-    serverConfig: null,
+    // Form copy of the server settings (Server view); null until they load.
     serverConfigEdit: null,
     serverConfigSaving: false,
 
@@ -195,13 +216,13 @@ new Vue({
     notificationsReadAt: 0,
     showNotifications: false,
 
-    // Public slice of the server settings (ports + forwarding window) as
-    // returned by /api/wireguard/server-config; the random-port generator
-    // stays inside the admin-configured window with it.
+    // Server settings as returned by /api/wireguard/server-config on every
+    // poll; the random-port generator stays inside its forwarding window.
     publicServerConfig: null,
 
     // Current screen, driven by location.hash so the back button works:
-    // '' → panel, '#/ports' → all ports, '#/client/<id>' → client detail.
+    // '' → panel, '#/client/<id>' → panel with that client selected,
+    // '#/traffic', '#/ports', '#/users', '#/server'.
     view: 'panel',
     viewClientId: null,
     clientSearch: '',
@@ -218,8 +239,6 @@ new Vue({
     allPortsProto: 'all',
     allPortsStatus: 'all',
 
-    uiTrafficStats: false,
-
     // Traffic dashboard (Plex-style ANCHO DE BANDA / CPU / RAM + peaks).
     // Realtime sampler lives server-side in lib/TrafficStats.js; here we
     // only poll it and shape ApexCharts series. Chart data survives reloads
@@ -235,9 +254,6 @@ new Vue({
     trafficRangeFetch: null,
     trafficScope: 'all',
     trafficPollCount: 0,
-    // Traffic is the centre of the panel: shown unless the user hid it
-    // (persisted as '0').
-    uiShowTraffic: localStorage.getItem('uiShowTraffic') !== '0',
     trafficHidden: { download: false, upload: false },
 
     uiChartType: 0,
@@ -435,8 +451,9 @@ new Vue({
       this.navigate('client', clientId);
     },
     navigate(view, clientId) {
-      const routes = { client: `#/client/${encodeURIComponent(clientId)}`, ports: '#/ports', users: '#/users' };
-      const hash = routes[view] || '';
+      let hash = '';
+      if (view === 'client') hash = `#/client/${encodeURIComponent(clientId)}`;
+      else if (view !== 'panel') hash = `#/${view}`;
       if (window.location && window.location.hash !== hash) {
         window.location.hash = hash; // hashchange → applyRoute
       } else {
@@ -446,13 +463,19 @@ new Vue({
     applyRoute() {
       const hash = (window.location && window.location.hash) || '';
       const client = /^#\/client\/(.+)$/.exec(hash);
+      const previous = this.view;
       if (client) {
         this.view = 'client';
         this.viewClientId = decodeURIComponent(client[1]);
       } else {
-        this.view = { '#/ports': 'ports', '#/users': 'users' }[hash] || 'panel';
+        const [, view] = /^#\/(traffic|ports|users|server)$/.exec(hash) || [];
+        this.view = view || 'panel';
         this.viewClientId = null;
+        if (view === 'server') this.resetServerConfig();
       }
+      // Picking another client next to the list must not move the list.
+      const inPanel = (view) => view === 'panel' || view === 'client';
+      if (inPanel(previous) && inPanel(this.view) && window.matchMedia(SPLIT_QUERY).matches) return;
       if (typeof window.scrollTo === 'function') window.scrollTo(0, 0);
     },
     async createUser() {
@@ -507,17 +530,52 @@ new Vue({
       return client ? client.name : clientId;
     },
     copyText(text) {
-      if (navigator.clipboard) navigator.clipboard.writeText(text).catch(() => {});
+      // The clipboard API needs HTTPS; the fallback also covers plain HTTP.
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(() => this.showCopied()).catch(() => this._fallbackCopy(text));
+      } else {
+        this._fallbackCopy(text);
+      }
+    },
+    showCopied() {
+      this.copyConfigSuccess = true;
+      setTimeout(() => {
+        this.copyConfigSuccess = false;
+      }, 3000);
     },
     // Same as the `timeago` filter, usable inside template expressions.
     ago(value) {
       return timeago.format(value, i18n.locale);
     },
     clientStatus(client) {
-      if (!client.enabled) return { label: this.$t('ui.statusDisabled'), dot: 'dot-none' };
+      if (!client.enabled) return { label: this.$t('ui.statusDisabled'), icon: 'none' };
       return client.online
-        ? { label: this.$t('ui.statusOnline'), dot: 'dot-ok' }
-        : { label: this.$t('ui.statusOffline'), dot: 'dot-off' };
+        ? { label: this.$t('ui.statusOnline'), icon: 'ok' }
+        : { label: this.$t('ui.statusOffline'), icon: 'off' };
+    },
+    // Live rate from the server's per-peer sampler (keyed by public key).
+    clientRate(client) {
+      const peer = client.enabled && this.traffic
+        && (this.traffic.peers || []).find((candidate) => candidate.id === client.publicKey);
+      return {
+        download: peer ? this.fmtSpeed(peer.txSpeed) : '—',
+        upload: peer ? this.fmtSpeed(peer.rxSpeed) : '—',
+      };
+    },
+    usageWidth(total) {
+      return total ? `${Math.max(1.5, (total / this.maxUsage) * 100)}%` : '0';
+    },
+    policySummary(client) {
+      const { blockedProtocols = [], customRules = [], peerAllowlist = [] } = client.networkPolicy || {};
+      const parts = [
+        blockedProtocols.length && this.$t('ui.blockedCount', { n: blockedProtocols.length }),
+        customRules.length && this.$t('ui.rulesCount', { n: customRules.length }),
+        peerAllowlist.length && this.$t('ui.peersCount', { n: peerAllowlist.length }),
+      ].filter(Boolean);
+      return parts.length ? parts.join(' · ') : this.$t('ui.policyNone');
+    },
+    toastIcon(type) {
+      return { success: 'ok', info: 'none' }[type] || 'bad';
     },
     toggleSeries(key) {
       this.trafficHidden = { ...this.trafficHidden, [key]: !this.trafficHidden[key] };
@@ -541,31 +599,41 @@ new Vue({
         console.error(err);
       }
     },
-    // ── Reachability dot + random port ────────────────────────────────────
+    // ── Reachability + random port ────────────────────────────────────────
     probeVerdictFor(clientId, ruleId) {
       const entry = this.lastProbeVerdict[`${clientId}:${ruleId}`];
       return entry ? entry.verdict : null;
     },
-    probeDotClass(clientId, ruleId) {
-      switch (this.probeVerdictFor(clientId, ruleId)) {
-        case 'ok':
-          return 'dot-ok';
-        case 'dnat-local':
-          return 'dot-warn';
-        case 'unreachable':
-        case 'rule-missing':
-          return 'dot-bad';
-        default:
-          // Unknown yet, UDP (not TCP-verifiable) or peer offline.
-          return 'dot-off';
-      }
-    },
-    probeDotTitle(client, rule) {
+    // What is known right now: the live client state wins over the last probe.
+    ruleVerdict(client, rule) {
+      if (!client.enabled || !this.forwardingEnabled) return null;
+      if (!client.online) return 'tunnel-down';
       const verdict = this.probeVerdictFor(client.id, rule.id);
-      if (!verdict) return this.$t('networkPolicy.probeNever');
-      return this.$t('networkPolicy.verdictTitle', {
-        verdict: this.$t(`networkPolicy.verdict.${verdict}`),
-      });
+      return verdict === 'tunnel-down' ? null : verdict;
+    },
+    // 'ok' | 'problems' | 'unknown' (never probed, or UDP: not verifiable).
+    verdictGroup(verdict) {
+      if (['ok', 'dnat-local'].includes(verdict)) return 'ok';
+      return ['unreachable', 'rule-missing', 'tunnel-down'].includes(verdict) ? 'problems' : 'unknown';
+    },
+    verdictIcon(verdict) {
+      if (verdict === 'dnat-local') return 'warn';
+      return { ok: 'ok', problems: 'bad', unknown: 'none' }[this.verdictGroup(verdict)];
+    },
+    verdictLabel(verdict) {
+      return verdict ? this.$t(`networkPolicy.verdict.${verdict}`) : this.$t('networkPolicy.probeNever');
+    },
+    // One problem opens its client and re-tests it; several open the filtered list.
+    reviewProblems() {
+      if (this.portProblems.length === 1) {
+        this.jumpToPeer(this.portProblems[0].client.id);
+        this.scheduleAutoProbe();
+        return;
+      }
+      this.allPortsStatus = 'problems';
+      this.allPortsProto = 'all';
+      this.allPortsSearch = '';
+      this.navigate('ports');
     },
     probeEntries() {
       if (!this.clients) return [];
@@ -647,7 +715,10 @@ new Vue({
       ]);
       if (generation !== this.refreshGeneration) return;
       if (users) this.users = users;
-      if (serverConfig) this.publicServerConfig = serverConfig;
+      if (serverConfig) {
+        this.publicServerConfig = serverConfig;
+        if (!this.serverConfigEdit) this.serverConfigEdit = { ...serverConfig };
+      }
       const forwardingChanged = this.forwardingEnabled !== (serverConfig?.forwardingEnabled === true);
       this.forwardingEnabled = serverConfig?.forwardingEnabled === true;
       this.clients = clients.map((client) => {
@@ -711,6 +782,7 @@ new Vue({
       const pfSignature = JSON.stringify(this.clients.map((client) => [
         client.id,
         client.enabled,
+        client.online,
         (client.portForwards || []).map((rule) => [rule.id, rule.proto, rule.extPort, rule.intPort]),
       ]));
       if (forwardingChanged || pfSignature !== this.lastPfSignature) {
@@ -926,19 +998,7 @@ new Vue({
     },
     copyConfigToClipboard() {
       if (!this.configDialog || !this.configDialog.text) return;
-      const { text } = this.configDialog;
-      // Try modern clipboard API first (requires HTTPS)
-      if (navigator.clipboard && window.isSecureContext) {
-        navigator.clipboard.writeText(text).then(() => {
-          this.copyConfigSuccess = true;
-          setTimeout(() => {
-            this.copyConfigSuccess = false;
-          }, 3000);
-        }).catch(() => this._fallbackCopy(text));
-      } else {
-        // Fallback for HTTP
-        this._fallbackCopy(text);
-      }
+      this.copyText(this.configDialog.text);
     },
     _fallbackCopy(text) {
       const el = document.createElement('textarea');
@@ -950,10 +1010,7 @@ new Vue({
       el.select();
       try {
         document.execCommand('copy');
-        this.copyConfigSuccess = true;
-        setTimeout(() => {
-          this.copyConfigSuccess = false;
-        }, 3000);
+        this.showCopied();
       } catch (err) {
         this.notify('No se pudo copiar al portapapeles.');
       }
@@ -1056,39 +1113,39 @@ new Vue({
         })
         .finally(() => this.refresh().catch(console.error));
     },
-    // Server Config methods
-    openServerConfig() {
-      this.serverConfigSaving = false;
-      this.api.getServerConfig()
-        .then((config) => {
-          this.serverConfig = config;
-          this.serverConfigEdit = { ...config };
-          this.showServerConfig = true;
-        })
-        .catch((err) => this.notify(err.message || err.toString()));
-    },
-    closeServerConfig() {
-      this.showServerConfig = false;
-      this.serverConfigEdit = null;
+    // ── Server settings ───────────────────────────────────────────────────
+    resetServerConfig() {
+      this.serverConfigEdit = this.publicServerConfig ? { ...this.publicServerConfig } : null;
     },
     saveServerConfig() {
       if (!this.serverConfigEdit) return;
+      // The kill switch has its own button: a stale form must not flip it.
+      const { forwardingEnabled, ...settings } = this.serverConfigEdit;
+      this.updateServerConfig(settings).then((saved) => {
+        if (saved) this.resetServerConfig();
+      });
+    },
+    toggleForwarding() {
+      if (this.forwardingEnabled && !window.confirm(this.$t('server.forwardingStopConfirm'))) return;
+      this.updateServerConfig({ forwardingEnabled: !this.forwardingEnabled });
+    },
+    async updateServerConfig(settings) {
       this.serverConfigSaving = true;
-      this.api.updateServerConfig(this.serverConfigEdit)
-        .then((result) => {
-          this.serverConfig = result;
-          const forwardingChanged = this.forwardingEnabled !== (result?.forwardingEnabled === true);
-          this.forwardingEnabled = result?.forwardingEnabled === true;
-          if (forwardingChanged) this.scheduleAutoProbe();
-          this.showServerConfig = false;
-          this.serverConfigEdit = null;
-          this.notify('Configuración del servidor guardada.', 'success');
-          this.refresh().catch(console.error);
-        })
-        .catch((err) => this.notify(err.message || err.toString()))
-        .finally(() => {
-          this.serverConfigSaving = false;
-        });
+      try {
+        const result = await this.api.updateServerConfig(settings);
+        this.publicServerConfig = result;
+        const forwardingChanged = this.forwardingEnabled !== (result?.forwardingEnabled === true);
+        this.forwardingEnabled = result?.forwardingEnabled === true;
+        if (forwardingChanged) this.scheduleAutoProbe();
+        this.notify(this.$t('server.saved'), 'success');
+        this.refresh().catch(console.error);
+        return true;
+      } catch (err) {
+        this.notify(err.message || err.toString());
+        return false;
+      } finally {
+        this.serverConfigSaving = false;
+      }
     },
     // ── Debounced auto-probe (trailing edge, re-armed not stacked) ────────
     scheduleAutoProbe() {
@@ -1102,7 +1159,8 @@ new Vue({
       if (!this.forwardingEnabled || !this.clients) return;
       const now = Date.now();
       for (const client of this.clients) {
-        if (!client.enabled || !this.isPfExpanded(client.id)) continue;
+        // Opened clients, plus the one on screen by default.
+        if (!client.enabled || !(this.isPfExpanded(client.id) || client === this.selectedClient)) continue;
         for (const rule of client.portForwards || []) {
           if (!rule || !rule.id) continue;
           const key = `${client.id}:${rule.id}`;
@@ -1130,7 +1188,7 @@ new Vue({
             if (previous && previous.verdict === result.verdict) continue;
             this.$set(this.lastProbeVerdict, key, record);
             this.notify(this.$t('networkPolicy.probeProblem', {
-              client: client.name, proto: rule.proto, port: rule.extPort, verdict: result.verdict,
+              client: client.name, proto: rule.proto, port: rule.extPort, verdict: this.$t(`networkPolicy.verdict.${result.verdict}`),
             }), 'error', 8000);
           } catch (err) {
             // 429 rate limits and transient failures are expected; stay quiet.
@@ -1196,7 +1254,7 @@ new Vue({
       }
     },
     async refreshTraffic() {
-      if (!this.authenticated || !this.uiShowTraffic) return;
+      if (!this.authenticated) return;
       let realtime = null;
       try {
         realtime = await this.api.getTrafficRealtime();
@@ -1257,15 +1315,6 @@ new Vue({
         console.error(err);
       }
     },
-    toggleTraffic() {
-      this.uiShowTraffic = !this.uiShowTraffic;
-      try {
-        localStorage.setItem('uiShowTraffic', this.uiShowTraffic ? '1' : '0');
-      } catch (err) {
-        console.error(err);
-      }
-      if (this.uiShowTraffic) this.refreshTraffic().catch((err) => console.error(err));
-    },
     fmtSpeed(bps) {
       if (bps === null || bps === undefined || Number.isNaN(Number(bps))) return '-';
       return `${bytes(Number(bps), 1)}/s`;
@@ -1285,16 +1334,11 @@ new Vue({
       });
     },
     async initialize() {
-      const [session, trafficStats, chartTypeRaw, lang] = await Promise.all([
+      const [session, chartTypeRaw, lang] = await Promise.all([
         this.api.getSession(),
-        this.api.getUiTrafficStats().catch(() => false),
         this.api.getChartType().catch(() => 0),
         this.api.getLang().catch(() => null),
       ]);
-      this.uiTrafficStats = trafficStats === true || trafficStats === 1 || trafficStats === '1' || trafficStats === 'true';
-      if (localStorage.getItem('uiShowTraffic') === null && this.uiTrafficStats) {
-        this.uiShowTraffic = true;
-      }
       const chartType = Number.parseInt(chartTypeRaw, 10);
       this.uiChartType = Number.isInteger(chartType) && UI_CHART_TYPES[chartType] ? chartType : 0;
       if (lang && lang !== localStorage.getItem('lang') && i18n.availableLocales.includes(lang)) {
@@ -1374,30 +1418,44 @@ new Vue({
       return this.clients.reduce((sum, client) => sum + ((client.portForwards || []).length), 0);
     },
     allPortsRows() {
-      if (!this.clients) return [];
       const search = (this.allPortsSearch || '').trim().toLowerCase();
-      const rows = [];
-      for (const client of this.clients) {
-        for (const rule of client.portForwards || []) {
-          const entry = this.lastProbeVerdict[`${client.id}:${rule.id}`];
-          rows.push({
-            client, rule, verdict: entry ? entry.verdict : null, at: entry ? entry.at : 0,
-          });
-        }
-      }
-      return rows.filter((row) => {
+      const severity = { problems: 0, ok: 1, unknown: 1 };
+      return this.portRows.filter((row) => {
         if (this.allPortsProto !== 'all' && row.rule.proto !== this.allPortsProto) return false;
-        if (this.allPortsStatus === 'ok' && !['ok', 'dnat-local'].includes(row.verdict)) return false;
-        if (this.allPortsStatus === 'problems' && !['unreachable', 'rule-missing'].includes(row.verdict)) return false;
-        // Unknown = gray dot: never probed, UDP (not verifiable) or peer offline.
-        if (this.allPortsStatus === 'unknown'
-          && row.verdict !== null && !['tunnel-down', 'indeterminate'].includes(row.verdict)) return false;
+        if (this.allPortsStatus !== 'all' && row.group !== this.allPortsStatus) return false;
         if (search) {
           const haystack = `${row.client.name} ${row.rule.proto} ${row.rule.extPort} ${row.rule.intPort}`.toLowerCase();
           if (!haystack.includes(search)) return false;
         }
         return true;
-      }).sort((a, b) => a.rule.extPort - b.rule.extPort);
+      }).sort((a, b) => severity[a.group] - severity[b.group] || a.rule.extPort - b.rule.extPort);
+    },
+    // Every forwarding rule on the server with its current verdict.
+    portRows() {
+      return (this.clients || []).flatMap((client) => (client.portForwards || []).map((rule) => {
+        const verdict = this.ruleVerdict(client, rule);
+        const entry = this.lastProbeVerdict[`${client.id}:${rule.id}`];
+        return {
+          client, rule, verdict, group: this.verdictGroup(verdict), at: entry ? entry.at : 0,
+        };
+      }));
+    },
+    portFilters() {
+      const count = (group) => this.portRows.filter((row) => row.group === group).length;
+      return [
+        { id: 'all', label: this.$t('ui.filterAll'), count: this.portRows.length },
+        { id: 'problems', label: this.$t('allPorts.statusProblems'), count: count('problems') },
+        { id: 'ok', label: this.$t('allPorts.statusOk'), count: count('ok') },
+        { id: 'unknown', label: this.$t('allPorts.statusUnknown'), count: count('unknown') },
+      ];
+    },
+    portProblems() {
+      return this.portRows.filter((row) => row.group === 'problems');
+    },
+    problemText() {
+      if (this.portProblems.length > 1) return this.$t('ui.problemMany', { n: this.portProblems.length });
+      const { client, rule, verdict } = this.portProblems[0];
+      return this.$t(verdict === 'tunnel-down' ? 'ui.problemOffline' : 'ui.problemProbe', { port: rule.extPort, client: client.name });
     },
     chartTypeConfig() {
       return UI_CHART_TYPES[this.uiChartType] || UI_CHART_TYPES[0];
@@ -1482,6 +1540,41 @@ new Vue({
       };
       return { download: stats('tx'), upload: stats('rx') };
     },
+    // Live rates, whatever range the chart is showing.
+    trafficNow() {
+      const hist = (this.traffic && this.traffic.history && this.traffic.history.wg0) || [];
+      const last = hist[hist.length - 1];
+      return { download: last ? last.tx : null, upload: last ? last.rx : null };
+    },
+    serverLoad() {
+      const { cpu = {}, mem = {} } = this.traffic || {};
+      return [
+        {
+          key: 'cpu', label: this.$t('traffic.cpu'), system: cpu.system || 0, process: cpu.process || 0, series: this.trafficCpuSeries,
+        },
+        {
+          key: 'mem', label: this.$t('ui.memory'), system: mem.system || 0, process: mem.process || 0, series: this.trafficMemSeries,
+        },
+      ];
+    },
+    // The client in the side panel: the routed one or, on the plain panel, the first.
+    selectedClient() {
+      return this.viewClientId ? this.viewClient : (this.clients || [])[0] || null;
+    },
+    maxUsage() {
+      return Math.max(1, ...(this.clients || []).flatMap((client) => [client.transferTx || 0, client.transferRx || 0]));
+    },
+    clientFilters() {
+      const clients = this.clients || [];
+      const online = this.onlineCount;
+      const disabled = clients.filter((client) => !client.enabled).length;
+      return [
+        { id: 'all', label: this.$t('ui.filterAll'), count: clients.length },
+        { id: 'online', label: this.$t('ui.filterOnline'), count: online },
+        { id: 'offline', label: this.$t('ui.filterOffline'), count: clients.length - online - disabled },
+        { id: 'disabled', label: this.$t('ui.filterDisabled'), count: disabled },
+      ];
+    },
     viewClient() {
       if (!this.clients || !this.viewClientId) return null;
       return this.clients.find((client) => client.id === this.viewClientId) || null;
@@ -1516,8 +1609,8 @@ new Vue({
         : (cpu.procHistory || []);
       const point = (s) => ({ x: s.t, y: Number((s.v || 0).toFixed(2)) });
       return [
-        { name: 'SISTEMA', data: hist.map(point) },
-        { name: 'WG-EASY', data: proc.map(point) },
+        { name: this.$t('ui.system'), data: hist.map(point) },
+        { name: 'WG-Easy', data: proc.map(point) },
       ];
     },
     trafficMemSeries() {
@@ -1529,8 +1622,8 @@ new Vue({
         : (mem.procHistory || []);
       const point = (s) => ({ x: s.t, y: Number((s.v || 0).toFixed(2)) });
       return [
-        { name: 'SISTEMA', data: hist.map(point) },
-        { name: 'WG-EASY', data: proc.map(point) },
+        { name: this.$t('ui.system'), data: hist.map(point) },
+        { name: 'WG-Easy', data: proc.map(point) },
       ];
     },
     trafficPanelOptions() {
@@ -1554,7 +1647,7 @@ new Vue({
           show: true,
           borderColor: c.grid,
           strokeDashArray: 0,
-          xaxis: { lines: { show: true } },
+          xaxis: { lines: { show: false } },
           padding: {
             left: 8, right: 8, top: 0, bottom: 0,
           },
@@ -1615,9 +1708,6 @@ new Vue({
     trafficCpuOptions() {
       const c = THEME_COLORS[this.theme] || THEME_COLORS.dark;
       return { ...this.trafficPctOptions, colors: [c.muted, c.download] };
-    },
-    trafficMemOptions() {
-      return this.trafficCpuOptions;
     },
     trafficAvg() {
       const hist = this.trafficBw;

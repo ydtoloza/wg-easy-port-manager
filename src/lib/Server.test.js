@@ -308,7 +308,7 @@ describe('HTTP server security', () => {
       })).status).toBe(200);
 
       // Only the path is restricted: the query string may be encoded.
-      for (const path of ['/', '/?next=%2Fa//../b', '/portal.html', '/css/app.css?v=6', '/js/vendor/vue.runtime.min.js']) {
+      for (const path of ['/', '/?next=%2Fa//../b', '/portal.html', '/css/app.css?v=6', '/css/fonts/archivo.woff2', '/js/vendor/vue.runtime.min.js']) {
         // eslint-disable-next-line no-await-in-loop
         expect([path, (await rawRequest(path)).status]).toEqual([path, 200]);
       }
